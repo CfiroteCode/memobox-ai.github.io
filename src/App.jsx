@@ -72,7 +72,7 @@ function createCard(raw, options = {}) {
 function createSentencePuzzle(raw, defaultLang = "vi-VN") {
   const tokens = Array.isArray(raw.tokens)
     ? raw.tokens.map((t) => String(t).trim()).filter(Boolean)
-    : String(raw.sentence || raw.front || "")
+    : String(raw.targetSentence || raw.sentence || "")
         .trim()
         .split(/\s+/)
         .filter(Boolean);
@@ -82,59 +82,30 @@ function createSentencePuzzle(raw, defaultLang = "vi-VN") {
     : [];
 
   const pool = shuffleArray([
-    ...tokens.map((text, idx) => ({ id: `t_${idx}_${uid()}`, text, isDistractor: false })),
-    ...distractors.slice(0, 4).map((text, idx) => ({
+    ...tokens.map((text, idx) => ({
+      id: `t_${idx}_${uid()}`,
+      text,
+      isDistractor: false,
+    })),
+    ...distractors.slice(0, 3).map((text, idx) => ({
       id: `d_${idx}_${uid()}`,
       text,
       isDistractor: true,
     })),
   ]);
 
+  const frenchPrompt = String(
+    raw.french || raw.translation || raw.promptFr || ""
+  ).trim();
+
   return {
     id: raw.id || uid(),
     lang: raw.lang || defaultLang,
-    translation: raw.translation || raw.back || "",
+    french: frenchPrompt,
     tokens,
     pool,
     toneHint: raw.toneHint || "",
-    note: raw.note || raw.example || "",
   };
-}
-
-function buildFallbackPuzzlesFromCards(cards, count = 10) {
-  const candidates = cards.filter((c) => c.example && c.example.trim().split(/\s+/).length >= 3);
-  const allWords = Array.from(
-    new Set(
-      cards.flatMap((c) =>
-        `${c.front.text} ${c.example || ""}`
-          .split(/\s+/)
-          .map((w) => w.replace(/[.,!?;:()"'«»]/g, "").trim())
-          .filter((w) => w.length > 0)
-      )
-    )
-  );
-
-  return shuffleArray(candidates)
-    .slice(0, count)
-    .map((card) => {
-      const tokens = card.example.trim().split(/\s+/);
-      const tokenSet = new Set(tokens.map((t) => t.toLowerCase()));
-      const distractors = shuffleArray(
-        allWords.filter((w) => !tokenSet.has(w.toLowerCase()))
-      ).slice(0, 3);
-
-      return createSentencePuzzle(
-        {
-          lang: card.front.lang || "vi-VN",
-          translation: card.back.text,
-          tokens,
-          distractors,
-          toneHint: card.toneHint || "",
-          note: `Carte source : ${card.front.text}`,
-        },
-        card.front.lang || "vi-VN"
-      );
-    });
 }
 
 function getDefaultData() {
@@ -220,17 +191,17 @@ function getDefaultData() {
         puzzles: [
           createSentencePuzzle({
             lang: "vi-VN",
-            translation: "Maman, je suis rentré(e).",
+            french: "Maman, je suis rentré(e).",
             tokens: ["Má", "ơi,", "con", "về", "rồi."],
             distractors: ["chưa", "đi", "mà"],
-            toneHint: "Má (sắc), về (huyền), rồi (ngã)",
+            toneHint: "Pronom de modestie pour un enfant envers sa mère",
           }),
           createSentencePuzzle({
             lang: "vi-VN",
-            translation: "Ce truc est pas cher et bien.",
+            french: "C'est pas cher et c'est bien.",
             tokens: ["Cái", "này", "rẻ", "mà", "tốt."],
             distractors: ["đắt", "không", "mả"],
-            toneHint: "rẻ (hỏi), tốt (nặng)",
+            toneHint: "Opposition entre deux adjectifs courts",
           }),
         ],
       },
@@ -329,7 +300,7 @@ export default function App() {
 
   // État remise en ordre de phrases
   const [placedTokenIds, setPlacedTokenIds] = useState([]);
-  const [puzzleChecked, setPuzzleChecked] = useState(null); // null | { ok: boolean, expected: string }
+  const [puzzleChecked, setPuzzleChecked] = useState(null);
 
   // Générateur de prompt & import (Flashcards)
   const [topic, setTopic] = useState("");
@@ -403,8 +374,12 @@ export default function App() {
       : currentItem.card.front
     : null;
 
-  const askIsLanguage = Boolean(currentItem?.card.isLanguage && askSide?.lang !== "fr-FR");
-  const ansIsLanguage = Boolean(currentItem?.card.isLanguage && ansSide?.lang !== "fr-FR");
+  const askIsLanguage = Boolean(
+    currentItem?.card.isLanguage && askSide?.lang !== "fr-FR"
+  );
+  const ansIsLanguage = Boolean(
+    currentItem?.card.isLanguage && ansSide?.lang !== "fr-FR"
+  );
 
   useEffect(() => {
     if (
@@ -415,11 +390,18 @@ export default function App() {
       activeDir === "frontToBack" &&
       currentItem.card.front
     ) {
-      speakText(currentItem.card.front.text, currentItem.card.front.lang, speechRate);
+      speakText(
+        currentItem.card.front.text,
+        currentItem.card.front.lang,
+        speechRate
+      );
     }
   }, [session, currentItem, tab, activeDir, speechRate]);
 
-  function buildQueueFromDecks(deckIds, { dueOnly = true, forceFront = false } = {}) {
+  function buildQueueFromDecks(
+    deckIds,
+    { dueOnly = true, forceFront = false } = {}
+  ) {
     const chosenDecks = data.decks.filter((d) => deckIds.includes(d.id));
     const items = [];
 
@@ -545,7 +527,8 @@ export default function App() {
                 sideState.nextReview =
                   Date.now() + (ZONE_CONFIG[nextZone]?.days || 2) * DAY_MS;
                 if (c.bidirectional) {
-                  p.nextDirection = dir === "frontToBack" ? "backToFront" : "frontToBack";
+                  p.nextDirection =
+                    dir === "frontToBack" ? "backToFront" : "frontToBack";
                 }
               }
 
@@ -650,7 +633,9 @@ export default function App() {
     if (trimmed) {
       setData((prev) => ({
         ...prev,
-        decks: prev.decks.map((d) => (d.id === deckId ? { ...d, title: trimmed } : d)),
+        decks: prev.decks.map((d) =>
+          d.id === deckId ? { ...d, title: trimmed } : d
+        ),
       }));
     }
     setEditingDeckId(null);
@@ -677,8 +662,8 @@ export default function App() {
   function prepareEnrichDeck(deck) {
     const deckHasLang = deck.cards.some((c) => c.isLanguage);
     const detectedLang =
-      deck.cards.find((c) => c.front?.lang && c.front.lang !== "fr-FR")?.front.lang ||
-      "vi-VN";
+      deck.cards.find((c) => c.front?.lang && c.front.lang !== "fr-FR")?.front
+        .lang || "vi-VN";
 
     setTargetDeckId(deck.id);
     setTopic(deck.title);
@@ -695,9 +680,12 @@ export default function App() {
   }
 
   function handleSpeechTest(lang) {
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const SpeechRec =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setSpeechStatus("Reconnaissance vocale indisponible ici (utilise Chrome en HTTPS).");
+      setSpeechStatus(
+        "Reconnaissance vocale indisponible ici (utilise Chrome en HTTPS)."
+      );
       return;
     }
     const rec = new SpeechRec();
@@ -713,7 +701,9 @@ export default function App() {
       setSpeechStatus("Transcription reçue");
     };
     rec.onerror = (err) => {
-      setSpeechStatus("Erreur micro : " + (err.error || "vérifie les permissions"));
+      setSpeechStatus(
+        "Erreur micro : " + (err.error || "vérifie les permissions")
+      );
     };
     rec.start();
   }
@@ -724,12 +714,10 @@ export default function App() {
 
     if (subMode === "sentenceBuilder") {
       const allPuzzles = data.sentencePacks.flatMap((p) => p.puzzles || []);
-      let series = shuffleArray(allPuzzles).slice(0, sentenceSeriesSize);
-
-      if (!series.length) {
-        const cards = chosenDecks.flatMap((d) => d.cards || []);
-        series = buildFallbackPuzzlesFromCards(cards, sentenceSeriesSize);
-      }
+      const validPuzzles = allPuzzles.filter(
+        (pz) => pz.french && Array.isArray(pz.tokens) && pz.tokens.length >= 2
+      );
+      const series = shuffleArray(validPuzzles).slice(0, sentenceSeriesSize);
 
       setGame({
         subMode: "sentenceBuilder",
@@ -810,7 +798,9 @@ export default function App() {
       streak: success ? game.streak + 1 : 0,
       solvedCount: success ? game.solvedCount + 1 : game.solvedCount,
       skippedCount: success ? game.skippedCount : game.skippedCount + 1,
-      missedCards: success ? game.missedCards : [...game.missedCards, missedEntry],
+      missedCards: success
+        ? game.missedCards
+        : [...game.missedCards, missedEntry],
       queue: nextQueue,
       finished: nextQueue.length === 0,
     });
@@ -836,7 +826,6 @@ export default function App() {
       ok,
       expected: puzzle.tokens.join(" "),
       user: placedWords.join(" "),
-      translation: puzzle.translation,
       toneHint: puzzle.toneHint,
     });
 
@@ -849,7 +838,8 @@ export default function App() {
 
   function handleGameListenAndCheck() {
     if (!activeGameEntry || activeGameEntry.kind !== "card") return;
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const SpeechRec =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       setGameFeedback("Micro non disponible ici (utilise Chrome en HTTPS).");
       return;
@@ -894,7 +884,9 @@ export default function App() {
 
     rec.onerror = (err) => {
       setGameListening(false);
-      setGameFeedback("Erreur micro : " + (err.error || "vérifie les permissions"));
+      setGameFeedback(
+        "Erreur micro : " + (err.error || "vérifie les permissions")
+      );
     };
 
     rec.start();
@@ -903,14 +895,18 @@ export default function App() {
   // --- PROMPT & IMPORT FLASHCARDS ---
   function buildPromptText() {
     const targetDeckObj =
-      targetDeckId !== "__NEW__" ? data.decks.find((d) => d.id === targetDeckId) : null;
+      targetDeckId !== "__NEW__"
+        ? data.decks.find((d) => d.id === targetDeckId)
+        : null;
     const cleanTopic =
       topic.trim() || targetDeckObj?.title || "concepts essentiels à retenir";
     const lines = [];
 
     if (attachPdf) {
       lines.push(
-        `IMPORTANT : J'ai joint le fichier PDF${pdfName ? ` "${pdfName}"` : ""} à cette conversation. Base tes flashcards directement sur le contenu de ce document.`
+        `IMPORTANT : J'ai joint le fichier PDF${
+          pdfName ? ` "${pdfName}"` : ""
+        } à cette conversation. Base tes flashcards directement sur le contenu de ce document.`
       );
     }
 
@@ -932,7 +928,9 @@ export default function App() {
     }
 
     if (extraContext.trim()) {
-      lines.push(`Contexte et précisions complémentaires : ${extraContext.trim()}`);
+      lines.push(
+        `Contexte et précisions complémentaires : ${extraContext.trim()}`
+      );
     }
 
     lines.push(
@@ -945,10 +943,14 @@ export default function App() {
           "Mode langue activé : utilise exclusivement le vietnamien du Nord (accent de Hanoï) pour les mots/phrases et les explications."
         );
       } else {
-        lines.push(`Mode langue activé : côté cible en ${targetLang}, traduction en français.`);
+        lines.push(
+          `Mode langue activé : côté cible en ${targetLang}, traduction en français.`
+        );
       }
       if (includeToneHint) {
-        lines.push("Remplis 'toneHint' avec la prononciation / le repère de ton (affiché au verso).");
+        lines.push(
+          "Remplis 'toneHint' avec la prononciation / le repère de ton (affiché au verso)."
+        );
       }
     } else {
       lines.push(
@@ -963,7 +965,11 @@ export default function App() {
   {
     "front": "question ou terme recto (langue cible)",
     "back": "réponse ou traduction verso (français)",
-    "toneHint": ${isLanguageMode && includeToneHint ? '"repère de ton / prononciation"' : '""'},
+    "toneHint": ${
+      isLanguageMode && includeToneHint
+        ? '"repère de ton / prononciation"'
+        : '""'
+    },
     "hint": "indice non spoilant",
     "example": "exemple court ou application",
     "isMinimalPair": false,
@@ -988,7 +994,9 @@ export default function App() {
           : "Prompt JSON copié (avec consigne anti-doublon)."
       );
     } catch {
-      setPromptFeedback("Copie auto bloquée : sélectionne le bloc ci-dessous.");
+      setPromptFeedback(
+        "Copie auto bloquée : sélectionne le bloc ci-dessous."
+      );
     }
   }
 
@@ -1071,6 +1079,11 @@ export default function App() {
   }
 
   // --- PROMPT & IMPORT SÉPARÉ : REMISE EN ORDRE DE PHRASES ---
+  function targetDeckObjTitle() {
+    if (targetDeckId === "__NEW__") return "";
+    return data.decks.find((d) => d.id === targetDeckId)?.title || "";
+  }
+
   function buildSentencePromptText() {
     const cleanTopic =
       sentenceTopic.trim() ||
@@ -1079,36 +1092,42 @@ export default function App() {
       "phrases courantes du quotidien";
 
     const lines = [
-      `Génère exactement ${sentenceCount} exercices de remise en ordre de phrases sur le thème : "${cleanTopic}".`,
+      `Génère exactement ${sentenceCount} exercices de traduction-reconstruction sur le thème : "${cleanTopic}".`,
+      "RÈGLE ANTI-SPOILER : 'french' doit être une phrase naturelle en français. Ne mets JAMAIS la phrase cible, ni une partie de 'tokens', dans 'french' ou 'toneHint'.",
       "ANTI-DOUBLON : Ne répète aucune phrase déjà générée dans cette conversation en cours.",
     ];
 
-    if (isLanguageMode && targetLang.toLowerCase().startsWith("vi") && northVietnamese) {
-      lines.push("Utilise exclusivement le vietnamien du Nord (accent de Hanoï) pour 'tokens' et 'distractors'.");
+    if (
+      isLanguageMode &&
+      targetLang.toLowerCase().startsWith("vi") &&
+      northVietnamese
+    ) {
+      lines.push(
+        "Utilise exclusivement le vietnamien du Nord (accent de Hanoï) pour 'tokens' et 'distractors'."
+      );
     }
 
     lines.push(
-      `Pour chaque exercice, fournis 'tokens' (les mots/morceaux dans le bon ordre) ET 'distractors' (2 ou 3 mots faux/intrus plausibles à ne pas inclure).
+      `Pour chaque exercice, fournis 'tokens' (les mots/morceaux de la réponse cachée dans le bon ordre) ET 'distractors' (2 ou 3 faux mots / intrus plausibles).
 Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
 \`\`\`json
 [
   {
     "lang": "${isLanguageMode ? targetLang : "fr-FR"}",
-    "translation": "traduction ou sens en français",
-    "tokens": ["mot1", "mot2", "mot3"],
+    "french": "Phrase naturelle en français à reconstruire",
+    "tokens": ["mot1", "mot2", "mot3", "mot4"],
     "distractors": ["intrus1", "intrus2", "intrus3"],
-    "toneHint": ${isLanguageMode && includeToneHint ? '"repère de ton court"' : '""'}
+    "toneHint": ${
+      isLanguageMode && includeToneHint
+        ? '"indication grammaticale courte sans spoiler la phrase"'
+        : '""'
+    }
   }
 ]
 \`\`\``
     );
 
     return lines.join("\n\n");
-  }
-
-  function targetDeckObjTitle() {
-    if (targetDeckId === "__NEW__") return "";
-    return data.decks.find((d) => d.id === targetDeckId)?.title || "";
   }
 
   async function handleCopySentencePrompt() {
@@ -1118,7 +1137,9 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
       await navigator.clipboard.writeText(prompt);
       setSentenceFeedback("Prompt « Phrases à ordonner » copié.");
     } catch {
-      setSentenceFeedback("Copie auto bloquée : sélectionne le bloc ci-dessous.");
+      setSentenceFeedback(
+        "Copie auto bloquée : sélectionne le bloc ci-dessous."
+      );
     }
   }
 
@@ -1134,12 +1155,22 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
 
     try {
       const parsed = JSON.parse(cleaned);
-      const list = Array.isArray(parsed) ? parsed : parsed.puzzles || parsed.sentences;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed.puzzles || parsed.sentences;
       if (!Array.isArray(list) || !list.length) {
         setSentenceImportError("Aucune phrase trouvée dans le JSON.");
         return;
       }
-      setPreviewPuzzles(list.map((item) => createSentencePuzzle(item, targetLang)));
+      const mapped = list.map((item) => createSentencePuzzle(item, targetLang));
+      const missingFrench = mapped.filter((p) => !p.french || p.tokens.length < 2);
+      if (missingFrench.length) {
+        setSentenceImportError(
+          "Chaque élément doit contenir 'french' (phrase FR) et au moins 2 'tokens'."
+        );
+        return;
+      }
+      setPreviewPuzzles(mapped);
     } catch (err) {
       setSentenceImportError("JSON invalide : " + err.message);
     }
@@ -1163,11 +1194,14 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
     setSentencePackTitle("");
     setSentenceJsonText("");
     setPreviewPuzzles(null);
+    setGameSubMode("sentenceBuilder");
     setTab("game");
   }
 
   function handleExportBackup() {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(data, null, 2)], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1203,12 +1237,19 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
 
   const speechMatches = useMemo(() => {
     if (!spokenText || !askSide) return null;
-    return normalizeText(spokenText, strictAccents) === normalizeText(askSide.text, strictAccents);
+    return (
+      normalizeText(spokenText, strictAccents) ===
+      normalizeText(askSide.text, strictAccents)
+    );
   }, [spokenText, askSide, strictAccents]);
 
-  const currentZoneNum = currentItem ? currentItem.card.progress[activeDir]?.zone ?? 0 : 0;
+  const currentZoneNum = currentItem
+    ? currentItem.card.progress[activeDir]?.zone ?? 0
+    : 0;
   const selectedTargetDeck =
-    targetDeckId !== "__NEW__" ? data.decks.find((d) => d.id === targetDeckId) : null;
+    targetDeckId !== "__NEW__"
+      ? data.decks.find((d) => d.id === targetDeckId)
+      : null;
 
   const activePuzzle =
     activeGameEntry?.kind === "puzzle" ? activeGameEntry.puzzle : null;
@@ -1791,17 +1832,29 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
 
             {!game ? (
               <div className="mb-note-box" style={{ marginTop: 16 }}>
-                <strong>Modes disponibles :</strong> Prononciation à voix haute, Réflexe rapide, et <strong>Remise en ordre de phrases</strong> (séries de 10/20/30 avec 2 à 3 mots intrus).
+                <strong>Modes disponibles :</strong> Prononciation à voix haute, Réflexe rapide, et <strong>Remise en ordre de phrases</strong> (phrase en français à reconstruire, réponse cachée jusqu'à vérification, 2 à 3 intrus).
               </div>
             ) : game.finished || !activeGameEntry ? (
-              <div className="mb-note-box" style={{ marginTop: 16, borderLeftColor: "var(--ok)" }}>
-                <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>Fin de manche — Score : {game.score} pts</h3>
+              <div className="mb-note-box" style={{ marginTop: 16, borderLeftColor: game.subMode === "sentenceBuilder" ? "var(--accent)" : "var(--ok)" }}>
+                <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
+                  {game.subMode === "sentenceBuilder" && game.solvedCount + game.skippedCount === 0
+                    ? "Aucun pack de phrases importé"
+                    : `Fin de manche — Score : ${game.score} pts`}
+                </h3>
                 <p style={{ margin: "4px 0 12px" }}>
-                  Validées : <strong>{game.solvedCount}</strong> · Passées (-3 pts) : <strong>{game.skippedCount}</strong>
+                  {game.subMode === "sentenceBuilder" && game.solvedCount + game.skippedCount === 0 ? (
+                    <>
+                      Va dans <strong>Prompt & Import (1B)</strong> pour copier le prompt dédié et importer un pack de phrases FR → cible.
+                    </>
+                  ) : (
+                    <>
+                      Validées : <strong>{game.solvedCount}</strong> · Passées (-3 pts) : <strong>{game.skippedCount}</strong>
+                    </>
+                  )}
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button className="mb-btn mb-btn-primary" onClick={() => startQuickGame(game.deckIds, game.subMode)}>
-                    Rejouer la manche
+                    Rejouer / Relancer
                   </button>
                   {game.missedCards.length > 0 && (
                     <button
@@ -1816,6 +1869,9 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
                       Rejouer les passées ({game.missedCards.length})
                     </button>
                   )}
+                  <button className="mb-btn" onClick={() => setTab("import")}>
+                    Aller à Prompt & Import
+                  </button>
                 </div>
               </div>
             ) : activePuzzle ? (
@@ -1832,13 +1888,17 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
                 </div>
 
                 <div className="mb-note-box" style={{ padding: 18, marginTop: 12 }}>
-                  <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>Sens à reconstituer :</small>
-                  <div className="mb-answer-word" style={{ marginTop: 6 }}>{activePuzzle.translation}</div>
+                  <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
+                    Traduis et reconstruis en {activePuzzle.lang} (réponse cachée jusqu'à vérification) :
+                  </small>
+                  <div className="mb-answer-word" style={{ marginTop: 6 }}>
+                    {activePuzzle.french}
+                  </div>
 
                   <div className="mb-token-slot" aria-label="Phrase construite">
                     {placedTokenIds.length === 0 ? (
                       <span style={{ color: "var(--ink-muted)", fontSize: "0.9rem" }}>
-                        Clique sur les mots ci-dessous pour construire la phrase…
+                        Clique sur les mots ci-dessous pour reconstituer la phrase…
                       </span>
                     ) : (
                       placedTokenIds.map((id) => {
@@ -1886,7 +1946,16 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
                   <div className="mb-note-box" style={{ borderLeftColor: puzzleChecked.ok ? "var(--ok)" : "var(--bad)" }}>
                     <strong>{puzzleChecked.ok ? "Bravo !" : "Correction :"}</strong>{" "}
                     <code>{puzzleChecked.expected}</code>
-                    {puzzleChecked.toneHint && <div><strong>Ton :</strong> {puzzleChecked.toneHint}</div>}
+                    {!puzzleChecked.ok && puzzleChecked.user && (
+                      <div style={{ marginTop: 4 }}>
+                        Ta proposition : <code>{puzzleChecked.user}</code>
+                      </div>
+                    )}
+                    {puzzleChecked.toneHint && (
+                      <div style={{ marginTop: 4 }}>
+                        <strong>Repère :</strong> {puzzleChecked.toneHint}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1919,7 +1988,7 @@ Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
                       advanceGame({
                         success: false,
                         penaltyPoints: 3,
-                        message: `-3 pts · Solution : ${activePuzzle.tokens.join(" ")}`,
+                        message: `-3 pts · Réponse : ${activePuzzle.tokens.join(" ")}`,
                       })
                     }
                   >
