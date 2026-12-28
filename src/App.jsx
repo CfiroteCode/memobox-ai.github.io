@@ -69,6 +69,74 @@ function createCard(raw, options = {}) {
   };
 }
 
+function createSentencePuzzle(raw, defaultLang = "vi-VN") {
+  const tokens = Array.isArray(raw.tokens)
+    ? raw.tokens.map((t) => String(t).trim()).filter(Boolean)
+    : String(raw.sentence || raw.front || "")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+  const distractors = Array.isArray(raw.distractors)
+    ? raw.distractors.map((d) => String(d).trim()).filter(Boolean)
+    : [];
+
+  const pool = shuffleArray([
+    ...tokens.map((text, idx) => ({ id: `t_${idx}_${uid()}`, text, isDistractor: false })),
+    ...distractors.slice(0, 4).map((text, idx) => ({
+      id: `d_${idx}_${uid()}`,
+      text,
+      isDistractor: true,
+    })),
+  ]);
+
+  return {
+    id: raw.id || uid(),
+    lang: raw.lang || defaultLang,
+    translation: raw.translation || raw.back || "",
+    tokens,
+    pool,
+    toneHint: raw.toneHint || "",
+    note: raw.note || raw.example || "",
+  };
+}
+
+function buildFallbackPuzzlesFromCards(cards, count = 10) {
+  const candidates = cards.filter((c) => c.example && c.example.trim().split(/\s+/).length >= 3);
+  const allWords = Array.from(
+    new Set(
+      cards.flatMap((c) =>
+        `${c.front.text} ${c.example || ""}`
+          .split(/\s+/)
+          .map((w) => w.replace(/[.,!?;:()"'«»]/g, "").trim())
+          .filter((w) => w.length > 0)
+      )
+    )
+  );
+
+  return shuffleArray(candidates)
+    .slice(0, count)
+    .map((card) => {
+      const tokens = card.example.trim().split(/\s+/);
+      const tokenSet = new Set(tokens.map((t) => t.toLowerCase()));
+      const distractors = shuffleArray(
+        allWords.filter((w) => !tokenSet.has(w.toLowerCase()))
+      ).slice(0, 3);
+
+      return createSentencePuzzle(
+        {
+          lang: card.front.lang || "vi-VN",
+          translation: card.back.text,
+          tokens,
+          distractors,
+          toneHint: card.toneHint || "",
+          note: `Carte source : ${card.front.text}`,
+        },
+        card.front.lang || "vi-VN"
+      );
+    });
+}
+
 function getDefaultData() {
   return {
     decks: [
@@ -145,6 +213,28 @@ function getDefaultData() {
         ],
       },
     ],
+    sentencePacks: [
+      {
+        id: "pack_vi_demo",
+        title: "Vietnamien du Nord — Phrases d'exemple",
+        puzzles: [
+          createSentencePuzzle({
+            lang: "vi-VN",
+            translation: "Maman, je suis rentré(e).",
+            tokens: ["Má", "ơi,", "con", "về", "rồi."],
+            distractors: ["chưa", "đi", "mà"],
+            toneHint: "Má (sắc), về (huyền), rồi (ngã)",
+          }),
+          createSentencePuzzle({
+            lang: "vi-VN",
+            translation: "Ce truc est pas cher et bien.",
+            tokens: ["Cái", "này", "rẻ", "mà", "tốt."],
+            distractors: ["đắt", "không", "mả"],
+            toneHint: "rẻ (hỏi), tốt (nặng)",
+          }),
+        ],
+      },
+    ],
   };
 }
 
@@ -183,7 +273,15 @@ export default function App() {
   const [data, setData] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          decks: Array.isArray(parsed.decks) ? parsed.decks : getDefaultData().decks,
+          sentencePacks: Array.isArray(parsed.sentencePacks)
+            ? parsed.sentencePacks
+            : getDefaultData().sentencePacks,
+        };
+      }
     } catch {
       // ignore storage errors
     }
@@ -220,19 +318,25 @@ export default function App() {
   const [draftB2fZone, setDraftB2fZone] = useState(0);
   const [draftNextDir, setDraftNextDir] = useState("frontToBack");
 
-  // Mode Jeu rapide (Prononciation / Réflexe)
+  // Mode Jeu rapide (Prononciation / Réflexe / Remise en ordre)
   const [gameSubMode, setGameSubMode] = useState("pronunciation");
+  const [sentenceSeriesSize, setSentenceSeriesSize] = useState(10);
   const [game, setGame] = useState(null);
   const [gameFeedback, setGameFeedback] = useState("");
   const [gameSpoken, setGameSpoken] = useState("");
   const [gameListening, setGameListening] = useState(false);
   const [gameShowAnswer, setGameShowAnswer] = useState(false);
 
-  // Générateur de prompt & import
+  // État remise en ordre de phrases
+  const [placedTokenIds, setPlacedTokenIds] = useState([]);
+  const [puzzleChecked, setPuzzleChecked] = useState(null); // null | { ok: boolean, expected: string }
+
+  // Générateur de prompt & import (Flashcards)
   const [topic, setTopic] = useState("");
   const [extraContext, setExtraContext] = useState("");
   const [attachPdf, setAttachPdf] = useState(false);
   const [pdfName, setPdfName] = useState("");
+  const [excludeExistingInDeck, setExcludeExistingInDeck] = useState(true);
 
   const [isLanguageMode, setIsLanguageMode] = useState(true);
   const [cardCount, setCardCount] = useState(30);
@@ -246,6 +350,16 @@ export default function App() {
   const [jsonText, setJsonText] = useState("");
   const [previewCards, setPreviewCards] = useState(null);
   const [importError, setImportError] = useState("");
+
+  // Prompt & import SÉPARÉ pour le jeu de remise en ordre de phrases
+  const [sentenceTopic, setSentenceTopic] = useState("");
+  const [sentenceCount, setSentenceCount] = useState(10);
+  const [sentencePrompt, setSentencePrompt] = useState("");
+  const [sentenceFeedback, setSentenceFeedback] = useState("");
+  const [sentencePackTitle, setSentencePackTitle] = useState("");
+  const [sentenceJsonText, setSentenceJsonText] = useState("");
+  const [previewPuzzles, setPreviewPuzzles] = useState(null);
+  const [sentenceImportError, setSentenceImportError] = useState("");
 
   useEffect(() => {
     try {
@@ -270,7 +384,6 @@ export default function App() {
     return { deck, card, forcedDir: head.forcedDir || null };
   }, [session, data.decks]);
 
-  // En mode Écoute seul : on force temporairement la face A (frontToBack)
   const activeDir = currentItem
     ? currentItem.forcedDir ||
       (currentItem.card.bidirectional
@@ -293,7 +406,6 @@ export default function App() {
   const askIsLanguage = Boolean(currentItem?.card.isLanguage && askSide?.lang !== "fr-FR");
   const ansIsLanguage = Boolean(currentItem?.card.isLanguage && ansSide?.lang !== "fr-FR");
 
-  // Lecture auto en mode Écoute seul uniquement sur la face A (frontToBack)
   useEffect(() => {
     if (
       session?.listenOnly &&
@@ -389,12 +501,18 @@ export default function App() {
     const nextQueue = session.queue.slice(1);
     const nextMissed =
       quality === "bad"
-        ? [...(session.missedItems || []), { deckId: deck.id, cardId: card.id, forcedDir: session.listenOnly ? "frontToBack" : null }]
+        ? [
+            ...(session.missedItems || []),
+            {
+              deckId: deck.id,
+              cardId: card.id,
+              forcedDir: session.listenOnly ? "frontToBack" : null,
+            },
+          ]
         : session.missedItems || [];
 
     let updatedCard = null;
 
-    // En drill libre ou écoute pure : pas d'impact sur les zones de répétition espacée
     if (!session.drillOnly && !session.listenOnly) {
       setData((prev) => ({
         ...prev,
@@ -564,6 +682,7 @@ export default function App() {
 
     setTargetDeckId(deck.id);
     setTopic(deck.title);
+    setSentenceTopic(deck.title);
     setIsLanguageMode(deckHasLang);
     if (deckHasLang) {
       setTargetLang(detectedLang);
@@ -602,8 +721,37 @@ export default function App() {
   // --- MODE JEU RAPIDE ---
   function startQuickGame(deckIds, subMode = gameSubMode) {
     const chosenDecks = data.decks.filter((d) => deckIds.includes(d.id));
-    const pool = [];
 
+    if (subMode === "sentenceBuilder") {
+      const allPuzzles = data.sentencePacks.flatMap((p) => p.puzzles || []);
+      let series = shuffleArray(allPuzzles).slice(0, sentenceSeriesSize);
+
+      if (!series.length) {
+        const cards = chosenDecks.flatMap((d) => d.cards || []);
+        series = buildFallbackPuzzlesFromCards(cards, sentenceSeriesSize);
+      }
+
+      setGame({
+        subMode: "sentenceBuilder",
+        deckIds,
+        score: 0,
+        streak: 0,
+        solvedCount: 0,
+        skippedCount: 0,
+        queue: series.map((pz) => ({ puzzle: pz })),
+        missedCards: [],
+        finished: series.length === 0,
+      });
+      setPlacedTokenIds([]);
+      setPuzzleChecked(null);
+      setGameFeedback("");
+      setGameSpoken("");
+      setGameShowAnswer(false);
+      setTab("game");
+      return;
+    }
+
+    const pool = [];
     chosenDecks.forEach((deck) => {
       deck.cards.forEach((card) => {
         if (subMode === "pronunciation" && !card.isLanguage) return;
@@ -623,6 +771,8 @@ export default function App() {
       missedCards: [],
       finished: queue.length === 0,
     });
+    setPlacedTokenIds([]);
+    setPuzzleChecked(null);
     setGameFeedback("");
     setGameSpoken("");
     setGameListening(false);
@@ -630,21 +780,29 @@ export default function App() {
     setTab("game");
   }
 
-  const activeGameCard = useMemo(() => {
+  const activeGameEntry = useMemo(() => {
     if (!game || !game.queue.length) return null;
     const head = game.queue[0];
+    if (head.puzzle) {
+      return { kind: "puzzle", puzzle: head.puzzle };
+    }
     const deck = data.decks.find((d) => d.id === head.deckId);
     const card = deck?.cards.find((c) => c.id === head.cardId);
     if (!deck || !card) return null;
-    return { deck, card };
+    return { kind: "card", deck, card };
   }, [game, data.decks]);
 
   function advanceGame({ success, penaltyPoints = 3, message = "" }) {
-    if (!game || !activeGameCard) return;
+    if (!game || !activeGameEntry) return;
     const nextQueue = game.queue.slice(1);
     const nextScore = success
       ? game.score + 10
       : Math.max(0, game.score - penaltyPoints);
+
+    const missedEntry =
+      activeGameEntry.kind === "puzzle"
+        ? { puzzle: activeGameEntry.puzzle }
+        : { deckId: activeGameEntry.deck.id, cardId: activeGameEntry.card.id };
 
     setGame({
       ...game,
@@ -652,27 +810,53 @@ export default function App() {
       streak: success ? game.streak + 1 : 0,
       solvedCount: success ? game.solvedCount + 1 : game.solvedCount,
       skippedCount: success ? game.skippedCount : game.skippedCount + 1,
-      missedCards: success
-        ? game.missedCards
-        : [...game.missedCards, { deckId: activeGameCard.deck.id, cardId: activeGameCard.card.id }],
+      missedCards: success ? game.missedCards : [...game.missedCards, missedEntry],
       queue: nextQueue,
       finished: nextQueue.length === 0,
     });
+    setPlacedTokenIds([]);
+    setPuzzleChecked(null);
     setGameFeedback(message);
     setGameSpoken("");
     setGameShowAnswer(false);
   }
 
+  function handleCheckPuzzle() {
+    if (!activeGameEntry || activeGameEntry.kind !== "puzzle") return;
+    const { puzzle } = activeGameEntry;
+    const placedWords = placedTokenIds
+      .map((id) => puzzle.pool.find((item) => item.id === id)?.text || "")
+      .filter(Boolean);
+
+    const userSentence = normalizeText(placedWords.join(" "), strictAccents);
+    const expectedSentence = normalizeText(puzzle.tokens.join(" "), strictAccents);
+    const ok = userSentence === expectedSentence;
+
+    setPuzzleChecked({
+      ok,
+      expected: puzzle.tokens.join(" "),
+      user: placedWords.join(" "),
+      translation: puzzle.translation,
+      toneHint: puzzle.toneHint,
+    });
+
+    if (ok) {
+      setGameFeedback(`+10 pts ! Phrase exacte : « ${puzzle.tokens.join(" ")} »`);
+    } else {
+      setGameFeedback("Ordre ou mots à ajuster. Regarde la correction ci-dessous.");
+    }
+  }
+
   function handleGameListenAndCheck() {
-    if (!activeGameCard) return;
+    if (!activeGameEntry || activeGameEntry.kind !== "card") return;
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       setGameFeedback("Micro non disponible ici (utilise Chrome en HTTPS).");
       return;
     }
 
-    const expectedText = activeGameCard.card.front.text;
-    const targetSpeechLang = activeGameCard.card.front.lang || "vi-VN";
+    const expectedText = activeGameEntry.card.front.text;
+    const targetSpeechLang = activeGameEntry.card.front.lang || "vi-VN";
     const rec = new SpeechRec();
     rec.lang = targetSpeechLang;
     rec.interimResults = false;
@@ -716,7 +900,7 @@ export default function App() {
     rec.start();
   }
 
-  // --- PROMPT & IMPORT ---
+  // --- PROMPT & IMPORT FLASHCARDS ---
   function buildPromptText() {
     const targetDeckObj =
       targetDeckId !== "__NEW__" ? data.decks.find((d) => d.id === targetDeckId) : null;
@@ -732,9 +916,18 @@ export default function App() {
 
     lines.push(`Génère exactement ${cardCount} flashcards sur : "${cleanTopic}".`);
 
-    if (targetDeckObj) {
+    lines.push(
+      "ANTI-DOUBLON : Ne répète AUCUNE flashcard déjà générée dans cette conversation en cours (ni mot, ni expression, ni sens équivalent)."
+    );
+
+    if (targetDeckObj && excludeExistingInDeck && targetDeckObj.cards.length > 0) {
+      const existingSample = targetDeckObj.cards
+        .slice(-40)
+        .map((c) => c.front.text)
+        .filter(Boolean)
+        .join(" | ");
       lines.push(
-        `Ces cartes viendront enrichir le lot existant "${targetDeckObj.title}" (qui contient déjà ${targetDeckObj.cards.length} cartes) : propose des éléments nouveaux et complémentaires.`
+        `Ces cartes viendront enrichir le lot existant "${targetDeckObj.title}" (${targetDeckObj.cards.length} cartes). Évite aussi ces éléments déjà présents : ${existingSample}`
       );
     }
 
@@ -764,7 +957,7 @@ export default function App() {
     }
 
     lines.push(
-      `Format de sortie OBLIGATOIRE : retourne UNIQUEMENT un unique bloc de code JSON valide (\`\`\`json ... \`\`\`), sans texte avant ni après, facilement sélectionnable et copiable, respectant ce schéma :
+      `Format de sortie OBLIGATOIRE : retourne UNIQUEMENT un unique bloc de code JSON valide (\`\`\`json ... \`\`\`), sans texte avant ni après :
 \`\`\`json
 [
   {
@@ -791,11 +984,11 @@ export default function App() {
       await navigator.clipboard.writeText(prompt);
       setPromptFeedback(
         attachPdf
-          ? "Prompt JSON copié ! Pense bien à joindre ton PDF dans la conversation avec l'IA."
-          : "Prompt JSON copié dans le presse-papier."
+          ? "Prompt JSON copié (avec consigne anti-doublon) ! Pense à joindre ton PDF."
+          : "Prompt JSON copié (avec consigne anti-doublon)."
       );
     } catch {
-      setPromptFeedback("Copie auto bloquée : sélectionne le bloc ci-dessous pour copier le prompt.");
+      setPromptFeedback("Copie auto bloquée : sélectionne le bloc ci-dessous.");
     }
   }
 
@@ -877,6 +1070,102 @@ export default function App() {
     setTab("decks");
   }
 
+  // --- PROMPT & IMPORT SÉPARÉ : REMISE EN ORDRE DE PHRASES ---
+  function buildSentencePromptText() {
+    const cleanTopic =
+      sentenceTopic.trim() ||
+      topic.trim() ||
+      targetDeckObjTitle() ||
+      "phrases courantes du quotidien";
+
+    const lines = [
+      `Génère exactement ${sentenceCount} exercices de remise en ordre de phrases sur le thème : "${cleanTopic}".`,
+      "ANTI-DOUBLON : Ne répète aucune phrase déjà générée dans cette conversation en cours.",
+    ];
+
+    if (isLanguageMode && targetLang.toLowerCase().startsWith("vi") && northVietnamese) {
+      lines.push("Utilise exclusivement le vietnamien du Nord (accent de Hanoï) pour 'tokens' et 'distractors'.");
+    }
+
+    lines.push(
+      `Pour chaque exercice, fournis 'tokens' (les mots/morceaux dans le bon ordre) ET 'distractors' (2 ou 3 mots faux/intrus plausibles à ne pas inclure).
+Réponds UNIQUEMENT avec un unique bloc JSON valide (\`\`\`json ... \`\`\`) :
+\`\`\`json
+[
+  {
+    "lang": "${isLanguageMode ? targetLang : "fr-FR"}",
+    "translation": "traduction ou sens en français",
+    "tokens": ["mot1", "mot2", "mot3"],
+    "distractors": ["intrus1", "intrus2", "intrus3"],
+    "toneHint": ${isLanguageMode && includeToneHint ? '"repère de ton court"' : '""'}
+  }
+]
+\`\`\``
+    );
+
+    return lines.join("\n\n");
+  }
+
+  function targetDeckObjTitle() {
+    if (targetDeckId === "__NEW__") return "";
+    return data.decks.find((d) => d.id === targetDeckId)?.title || "";
+  }
+
+  async function handleCopySentencePrompt() {
+    const prompt = buildSentencePromptText();
+    setSentencePrompt(prompt);
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setSentenceFeedback("Prompt « Phrases à ordonner » copié.");
+    } catch {
+      setSentenceFeedback("Copie auto bloquée : sélectionne le bloc ci-dessous.");
+    }
+  }
+
+  function handlePreviewSentences() {
+    setSentenceImportError("");
+    setPreviewPuzzles(null);
+    const cleaned = sentenceJsonText
+      .trim()
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    try {
+      const parsed = JSON.parse(cleaned);
+      const list = Array.isArray(parsed) ? parsed : parsed.puzzles || parsed.sentences;
+      if (!Array.isArray(list) || !list.length) {
+        setSentenceImportError("Aucune phrase trouvée dans le JSON.");
+        return;
+      }
+      setPreviewPuzzles(list.map((item) => createSentencePuzzle(item, targetLang)));
+    } catch (err) {
+      setSentenceImportError("JSON invalide : " + err.message);
+    }
+  }
+
+  function handleConfirmSentenceImport() {
+    if (!previewPuzzles || !previewPuzzles.length) return;
+    const title =
+      sentencePackTitle.trim() ||
+      sentenceTopic.trim() ||
+      `Phrases (${new Date().toLocaleDateString("fr-FR")})`;
+
+    setData((prev) => ({
+      ...prev,
+      sentencePacks: [
+        { id: uid(), title, puzzles: previewPuzzles },
+        ...prev.sentencePacks,
+      ],
+    }));
+
+    setSentencePackTitle("");
+    setSentenceJsonText("");
+    setPreviewPuzzles(null);
+    setTab("game");
+  }
+
   function handleExportBackup() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -895,7 +1184,12 @@ export default function App() {
       try {
         const parsed = JSON.parse(String(reader.result || ""));
         if (Array.isArray(parsed.decks)) {
-          setData(parsed);
+          setData({
+            decks: parsed.decks,
+            sentencePacks: Array.isArray(parsed.sentencePacks)
+              ? parsed.sentencePacks
+              : getDefaultData().sentencePacks,
+          });
           alert("Sauvegarde restaurée.");
         } else {
           alert("Fichier de sauvegarde invalide.");
@@ -916,10 +1210,13 @@ export default function App() {
   const selectedTargetDeck =
     targetDeckId !== "__NEW__" ? data.decks.find((d) => d.id === targetDeckId) : null;
 
+  const activePuzzle =
+    activeGameEntry?.kind === "puzzle" ? activeGameEntry.puzzle : null;
+
   return (
     <div className="mb-page">
       <style>{`
-        @import url('[https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap](https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap)');
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
 
         :root {
           --paper: #FAF7F2;
@@ -950,312 +1247,120 @@ export default function App() {
           padding: 24px 16px 56px;
         }
 
-        .mb-container {
-          max-width: 860px;
-          margin: 0 auto;
-        }
+        .mb-container { max-width: 860px; margin: 0 auto; }
 
         .mb-header {
-          display: flex;
-          flex-wrap: wrap;
-          justify-content: space-between;
-          align-items: center;
-          gap: 14px;
-          padding-bottom: 18px;
-          border-bottom: 1px solid var(--line);
-          margin-bottom: 22px;
+          display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+          gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--line); margin-bottom: 22px;
         }
 
         .mb-brand h1 {
-          margin: 0;
-          font-family: 'Fraunces', Georgia, serif;
-          font-size: 1.75rem;
-          letter-spacing: -0.02em;
-          color: var(--ink);
+          margin: 0; font-family: 'Fraunces', Georgia, serif; font-size: 1.75rem;
+          letter-spacing: -0.02em; color: var(--ink);
         }
-
-        .mb-brand p {
-          margin: 2px 0 0;
-          font-size: 0.9rem;
-          color: var(--ink-muted);
-        }
+        .mb-brand p { margin: 2px 0 0; font-size: 0.9rem; color: var(--ink-muted); }
 
         .mb-nav {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 6px;
-          background: var(--paper-warm);
-          padding: 5px;
-          border-radius: 12px;
-          border: 1px solid var(--line);
+          display: flex; flex-wrap: wrap; gap: 6px;
+          background: var(--paper-warm); padding: 5px; border-radius: 12px; border: 1px solid var(--line);
         }
-
         .mb-nav button {
-          border: none;
-          background: transparent;
-          color: var(--ink-muted);
-          font-weight: 600;
-          font-size: 0.88rem;
-          padding: 8px 13px;
-          border-radius: 8px;
-          cursor: pointer;
-          transition: all 0.16s ease;
+          border: none; background: transparent; color: var(--ink-muted); font-weight: 600;
+          font-size: 0.88rem; padding: 8px 13px; border-radius: 8px; cursor: pointer;
         }
-
         .mb-nav button.is-active {
-          background: var(--paper-card);
-          color: var(--ink);
-          box-shadow: 0 2px 6px rgba(28, 25, 23, 0.08);
+          background: var(--paper-card); color: var(--ink); box-shadow: 0 2px 6px rgba(28, 25, 23, 0.08);
         }
 
         .mb-panel {
-          background: var(--paper-card);
-          border: 1px solid var(--line);
-          border-radius: 16px;
-          padding: 20px;
-          box-shadow: var(--shadow);
-          margin-bottom: 16px;
+          background: var(--paper-card); border: 1px solid var(--line); border-radius: 16px;
+          padding: 20px; box-shadow: var(--shadow); margin-bottom: 16px;
         }
 
         .mb-btn {
-          background: var(--paper-card);
-          color: var(--ink);
-          border: 1px solid var(--line);
-          border-radius: 10px;
-          padding: 9px 14px;
-          font-weight: 600;
-          font-size: 0.9rem;
-          cursor: pointer;
-          transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+          background: var(--paper-card); color: var(--ink); border: 1px solid var(--line);
+          border-radius: 10px; padding: 9px 14px; font-weight: 600; font-size: 0.9rem; cursor: pointer;
         }
-
-        .mb-btn:hover:not(:disabled) {
-          background: var(--paper-warm);
-          border-color: #CFC5B4;
-        }
-
-        .mb-btn:active:not(:disabled) {
-          transform: translateY(1px);
-        }
-
-        .mb-btn:disabled {
-          opacity: 0.42;
-          cursor: not-allowed;
-        }
-
-        .mb-btn-primary {
-          background: var(--ink);
-          color: #FAF7F2;
-          border-color: var(--ink);
-        }
-
-        .mb-btn-primary:hover:not(:disabled) {
-          background: #2E2925;
-          border-color: #2E2925;
-        }
-
-        .mb-btn-accent {
-          background: var(--accent);
-          color: #FFFFFF;
-          border-color: var(--accent);
-        }
-
-        .mb-btn-accent:hover:not(:disabled) {
-          background: #92400E;
-        }
-
-        .mb-btn-danger {
-          color: var(--bad);
-          border-color: #FECACA;
-          background: #FFF5F5;
-        }
-
-        .mb-btn-danger:hover:not(:disabled) {
-          background: var(--bad-soft);
-        }
+        .mb-btn:hover:not(:disabled) { background: var(--paper-warm); border-color: #CFC5B4; }
+        .mb-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+        .mb-btn-primary { background: var(--ink); color: #FAF7F2; border-color: var(--ink); }
+        .mb-btn-accent { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
+        .mb-btn-danger { color: var(--bad); border-color: #FECACA; background: #FFF5F5; }
 
         .mb-deck-card {
-          border: 1px solid var(--line);
-          background: var(--paper-card);
-          border-radius: 14px;
-          padding: 16px 18px;
-          margin-bottom: 12px;
-          box-shadow: 0 3px 10px rgba(28, 25, 23, 0.04);
+          border: 1px solid var(--line); background: var(--paper-card); border-radius: 14px;
+          padding: 16px 18px; margin-bottom: 12px; box-shadow: 0 3px 10px rgba(28, 25, 23, 0.04);
         }
 
         .mb-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 0.78rem;
-          font-weight: 600;
-          padding: 4px 10px;
-          border-radius: 999px;
-          background: var(--paper-warm);
-          color: var(--ink);
+          display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; font-weight: 600;
+          padding: 4px 10px; border-radius: 999px; background: var(--paper-warm); color: var(--ink);
         }
-
-        .mb-pill-lang {
-          background: var(--accent-soft);
-          color: #92400E;
-        }
+        .mb-pill-lang { background: var(--accent-soft); color: #92400E; }
 
         .mb-zones-legend {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
-          gap: 8px;
-          margin-top: 14px;
+          display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; margin-top: 14px;
         }
-
         .mb-zone-chip {
-          background: var(--paper);
-          border: 1px solid var(--line);
-          border-radius: 10px;
-          padding: 8px 10px;
-          font-size: 0.78rem;
+          background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 0.78rem;
         }
+        .mb-zone-chip strong { display: block; font-size: 0.84rem; }
 
-        .mb-zone-chip strong {
-          display: block;
-          font-size: 0.84rem;
-        }
-
-        .mb-flip-scene {
-          perspective: 1200px;
-          margin: 14px 0 18px;
-        }
-
-        .mb-flip-card {
-          display: grid;
-          transform-style: preserve-3d;
-          transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-        }
-
-        .mb-flip-card.is-flipped {
-          transform: rotateY(180deg);
-        }
-
+        .mb-flip-scene { perspective: 1200px; margin: 14px 0 18px; }
+        .mb-flip-card { display: grid; transform-style: preserve-3d; transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+        .mb-flip-card.is-flipped { transform: rotateY(180deg); }
         .mb-face {
-          grid-area: 1 / 1;
-          backface-visibility: hidden;
-          -webkit-backface-visibility: hidden;
+          grid-area: 1 / 1; backface-visibility: hidden; -webkit-backface-visibility: hidden;
           background: linear-gradient(180deg, #FFFFFF 0%, #FDFBF7 100%);
-          border: 1px solid var(--line);
-          border-radius: 16px;
-          padding: 22px;
-          box-shadow: var(--shadow);
-          min-height: 260px;
-          max-height: 72vh;
-          overflow-y: auto;
-          overflow-wrap: anywhere;
-          word-break: break-word;
-          display: flex;
-          flex-direction: column;
-          justify-content: space-between;
+          border: 1px solid var(--line); border-radius: 16px; padding: 22px; box-shadow: var(--shadow);
+          min-height: 260px; max-height: 72vh; overflow-y: auto; overflow-wrap: anywhere;
+          display: flex; flex-direction: column; justify-content: space-between;
         }
-
-        .mb-face-back {
-          transform: rotateY(180deg);
-          background: linear-gradient(180deg, #FFFDF9 0%, #F7F2E8 100%);
-        }
+        .mb-face-back { transform: rotateY(180deg); background: linear-gradient(180deg, #FFFDF9 0%, #F7F2E8 100%); }
 
         .mb-word {
-          font-family: 'Fraunces', Georgia, serif;
-          font-size: 1.75rem;
-          line-height: 1.28;
-          margin: 12px 0;
-          color: var(--ink);
-          overflow-wrap: anywhere;
+          font-family: 'Fraunces', Georgia, serif; font-size: 1.75rem; line-height: 1.28;
+          margin: 12px 0; color: var(--ink); overflow-wrap: anywhere;
         }
-
-        .mb-answer-word {
-          font-size: 1.25rem;
-          line-height: 1.4;
-          font-weight: 700;
-          color: var(--ink);
-          overflow-wrap: anywhere;
-        }
+        .mb-answer-word { font-size: 1.25rem; line-height: 1.4; font-weight: 700; color: var(--ink); }
 
         .mb-note-box {
-          background: var(--paper);
-          border-left: 3px solid var(--accent);
-          border-radius: 8px;
-          padding: 10px 12px;
-          font-size: 0.9rem;
-          margin-top: 10px;
-          overflow-wrap: anywhere;
+          background: var(--paper); border-left: 3px solid var(--accent); border-radius: 8px;
+          padding: 10px 12px; font-size: 0.9rem; margin-top: 10px; overflow-wrap: anywhere;
         }
 
         .mb-code-block {
-          margin-top: 12px;
-          background: #1C1917;
-          color: #FAF7F2;
-          border-radius: 12px;
-          padding: 14px;
-          font-family: 'JetBrains Mono', monospace;
-          font-size: 0.8rem;
-          line-height: 1.5;
-          white-space: pre-wrap;
-          overflow-x: auto;
-          overflow-wrap: anywhere;
+          margin-top: 12px; background: #1C1917; color: #FAF7F2; border-radius: 12px;
+          padding: 14px; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem;
+          line-height: 1.5; white-space: pre-wrap; overflow-x: auto; overflow-wrap: anywhere;
         }
 
-        .mb-rate-grid {
-          display: grid;
-          grid-template-columns: repeat(3, 1fr);
-          gap: 10px;
+        .mb-token-slot {
+          min-height: 54px; padding: 10px; border-radius: 12px;
+          border: 1.5px dashed #C7BFA9; background: var(--paper);
+          display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px;
         }
+        .mb-token-btn {
+          background: var(--paper-card); border: 1px solid var(--line); border-radius: 9px;
+          padding: 7px 12px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+        }
+        .mb-token-btn.is-placed { background: var(--accent-soft); border-color: #D97706; color: #92400E; }
 
-        .mb-rate-bad {
-          background: var(--bad-soft);
-          border-color: #FCA5A5;
-          color: var(--bad);
-        }
+        .mb-rate-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        .mb-rate-bad { background: var(--bad-soft); border-color: #FCA5A5; color: var(--bad); }
+        .mb-rate-mid { background: var(--accent-soft); border-color: #FCD34D; color: #92400E; }
+        .mb-rate-easy { background: var(--ok-soft); border-color: #86EFAC; color: var(--ok); }
 
-        .mb-rate-mid {
-          background: var(--accent-soft);
-          border-color: #FCD34D;
-          color: #92400E;
+        input[type="text"], select, textarea {
+          width: 100%; border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+          border-radius: 10px; padding: 10px 12px; font-family: inherit; font-size: 0.95rem;
         }
-
-        .mb-rate-easy {
-          background: var(--ok-soft);
-          border-color: #86EFAC;
-          color: var(--ok);
-        }
-
-        input[type="text"],
-        select,
-        textarea {
-          width: 100%;
-          border: 1px solid var(--line);
-          background: var(--paper);
-          color: var(--ink);
-          border-radius: 10px;
-          padding: 10px 12px;
-          font-family: inherit;
-          font-size: 0.95rem;
-        }
-
-        textarea {
-          font-family: 'JetBrains Mono', monospace;
-          font-size: 0.85rem;
-        }
-
-        .mb-field-label {
-          display: block;
-          font-weight: 600;
-          font-size: 0.88rem;
-          margin: 12px 0 6px;
-        }
+        textarea { font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
+        .mb-field-label { display: block; font-weight: 600; font-size: 0.88rem; margin: 12px 0 6px; }
 
         @media (max-width: 600px) {
-          .mb-rate-grid {
-            grid-template-columns: 1fr;
-          }
-          .mb-word {
-            font-size: 1.45rem;
-          }
+          .mb-rate-grid { grid-template-columns: 1fr; }
+          .mb-word { font-size: 1.45rem; }
         }
       `}</style>
 
@@ -1267,28 +1372,16 @@ export default function App() {
           </div>
 
           <nav className="mb-nav" aria-label="Navigation principale">
-            <button
-              className={tab === "decks" ? "is-active" : ""}
-              onClick={() => setTab("decks")}
-            >
+            <button className={tab === "decks" ? "is-active" : ""} onClick={() => setTab("decks")}>
               Lots
             </button>
-            <button
-              className={tab === "study" ? "is-active" : ""}
-              onClick={() => setTab("study")}
-            >
+            <button className={tab === "study" ? "is-active" : ""} onClick={() => setTab("study")}>
               Réviser
             </button>
-            <button
-              className={tab === "game" ? "is-active" : ""}
-              onClick={() => setTab("game")}
-            >
+            <button className={tab === "game" ? "is-active" : ""} onClick={() => setTab("game")}>
               Jeu rapide
             </button>
-            <button
-              className={tab === "import" ? "is-active" : ""}
-              onClick={() => setTab("import")}
-            >
+            <button className={tab === "import" ? "is-active" : ""} onClick={() => setTab("import")}>
               Prompt & Import
             </button>
           </nav>
@@ -1297,15 +1390,7 @@ export default function App() {
         {tab === "decks" && (
           <section>
             <div className="mb-panel">
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  alignItems: "center",
-                }}
-              >
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
                 <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
                   <button
                     className="mb-btn mb-btn-primary"
@@ -1319,7 +1404,6 @@ export default function App() {
                   >
                     Réviser (mélangé)
                   </button>
-
                   <button
                     className="mb-btn"
                     onClick={() => {
@@ -1332,7 +1416,6 @@ export default function App() {
                   >
                     Mode Écoute (Face A)
                   </button>
-
                   <button
                     className="mb-btn"
                     onClick={() => {
@@ -1345,7 +1428,6 @@ export default function App() {
                   >
                     Drill libre (rejouer)
                   </button>
-
                   <button
                     className="mb-btn mb-btn-accent"
                     onClick={() => {
@@ -1358,55 +1440,26 @@ export default function App() {
                 </div>
 
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button className="mb-btn" onClick={handleExportBackup}>
-                    Exporter JSON
-                  </button>
+                  <button className="mb-btn" onClick={handleExportBackup}>Exporter JSON</button>
                   <label className="mb-btn" style={{ cursor: "pointer" }}>
                     Importer sauvegarde
-                    <input
-                      type="file"
-                      accept=".json"
-                      onChange={handleImportBackup}
-                      style={{ display: "none" }}
-                    />
+                    <input type="file" accept=".json" onChange={handleImportBackup} style={{ display: "none" }} />
                   </label>
                 </div>
               </div>
 
-              <div
-                style={{
-                  display: "flex",
-                  gap: 14,
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  marginTop: 12,
-                }}
-              >
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", marginTop: 12 }}>
                 <label style={{ fontSize: "0.88rem", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={onlyMinimalPairs}
-                    onChange={(e) => setOnlyMinimalPairs(e.target.checked)}
-                  />{" "}
+                  <input type="checkbox" checked={onlyMinimalPairs} onChange={(e) => setOnlyMinimalPairs(e.target.checked)} />{" "}
                   Tons / Paires minimales
                 </label>
-
                 <label style={{ fontSize: "0.88rem", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={listenOnlyMode}
-                    onChange={(e) => setListenOnlyMode(e.target.checked)}
-                  />{" "}
-                  Forcer Mode Écoute sur Face A (sans réponse)
+                  <input type="checkbox" checked={listenOnlyMode} onChange={(e) => setListenOnlyMode(e.target.checked)} />{" "}
+                  Forcer Mode Écoute sur Face A
                 </label>
-
                 <label style={{ fontSize: "0.88rem" }}>
                   Vitesse voix :{" "}
-                  <select
-                    style={{ width: "auto", padding: "5px 8px" }}
-                    value={speechRate}
-                    onChange={(e) => setSpeechRate(Number(e.target.value))}
-                  >
+                  <select style={{ width: "auto", padding: "5px 8px" }} value={speechRate} onChange={(e) => setSpeechRate(Number(e.target.value))}>
                     <option value={0.75}>0.75x (lent)</option>
                     <option value={1}>1.0x (normal)</option>
                     <option value={1.2}>1.2x (rapide)</option>
@@ -1432,15 +1485,7 @@ export default function App() {
 
               return (
                 <div key={deck.id} className="mb-deck-card">
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 10,
-                      alignItems: "center",
-                    }}
-                  >
+                  <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
                     {isRenaming ? (
                       <div style={{ display: "flex", gap: 8, flex: "1 1 280px", alignItems: "center" }}>
                         <input
@@ -1453,15 +1498,8 @@ export default function App() {
                           }}
                           style={{ padding: "7px 10px" }}
                         />
-                        <button
-                          className="mb-btn mb-btn-primary"
-                          onClick={() => commitRenameDeck(deck.id)}
-                        >
-                          Valider
-                        </button>
-                        <button className="mb-btn" onClick={() => setEditingDeckId(null)}>
-                          Annuler
-                        </button>
+                        <button className="mb-btn mb-btn-primary" onClick={() => commitRenameDeck(deck.id)}>Valider</button>
+                        <button className="mb-btn" onClick={() => setEditingDeckId(null)}>Annuler</button>
                       </div>
                     ) : (
                       <label style={{ fontWeight: 700, fontSize: "1.02rem", cursor: "pointer" }}>
@@ -1482,25 +1520,12 @@ export default function App() {
                     )}
 
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                      {langCount > 0 && (
-                        <span className="mb-pill mb-pill-lang">Langue ({langCount})</span>
-                      )}
-                      <span className="mb-pill">
-                        {mastered}/{deck.cards.length} maîtrisées · {due} à revoir
-                      </span>
+                      {langCount > 0 && <span className="mb-pill mb-pill-lang">Langue ({langCount})</span>}
+                      <span className="mb-pill">{mastered}/{deck.cards.length} maîtrisées · {due} à revoir</span>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 10,
-                      marginTop: 12,
-                      alignItems: "center",
-                    }}
-                  >
+                  <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginTop: 12, alignItems: "center" }}>
                     <label style={{ fontSize: "0.88rem" }}>
                       Rythme :{" "}
                       <select
@@ -1521,23 +1546,12 @@ export default function App() {
                     </label>
 
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button className="mb-btn" onClick={() => prepareEnrichDeck(deck)}>
-                        + Étoffer
-                      </button>
-                      <button className="mb-btn" onClick={() => startRenameDeck(deck)}>
-                        Renommer
-                      </button>
-                      <button className="mb-btn mb-btn-danger" onClick={() => deleteDeck(deck.id)}>
-                        Supprimer
-                      </button>
+                      <button className="mb-btn" onClick={() => prepareEnrichDeck(deck)}>+ Étoffer</button>
+                      <button className="mb-btn" onClick={() => startRenameDeck(deck)}>Renommer</button>
+                      <button className="mb-btn mb-btn-danger" onClick={() => deleteDeck(deck.id)}>Supprimer</button>
                       <button
                         className="mb-btn mb-btn-primary"
-                        onClick={() =>
-                          startSession([deck.id], {
-                            listenOnly: listenOnlyMode,
-                            drillOnly: false,
-                          })
-                        }
+                        onClick={() => startSession([deck.id], { listenOnly: listenOnlyMode, drillOnly: false })}
                       >
                         Réviser ce lot
                       </button>
@@ -1561,413 +1575,170 @@ export default function App() {
                     ? "Tu peux rejouer cette série mélangée, ne cibler que les cartes manquées, ou lancer un jeu rapide."
                     : "Choisis un lot dans l'onglet Lots pour lancer une révision mélangée."}
                 </p>
-
                 <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
                   {session && (
                     <>
-                      <button
-                        className="mb-btn mb-btn-primary"
-                        onClick={() => replayCurrentSeries(false)}
-                      >
+                      <button className="mb-btn mb-btn-primary" onClick={() => replayCurrentSeries(false)}>
                         Refaire toute la série (mélangée)
                       </button>
                       {(session.missedItems?.length || 0) > 0 && (
-                        <button
-                          className="mb-btn mb-btn-accent"
-                          onClick={() => replayCurrentSeries(true)}
-                        >
+                        <button className="mb-btn mb-btn-accent" onClick={() => replayCurrentSeries(true)}>
                           Revoir les erreurs ({session.missedItems.length})
                         </button>
                       )}
                     </>
                   )}
-                  <button className="mb-btn" onClick={() => setTab("decks")}>
-                    Retour aux lots
-                  </button>
+                  <button className="mb-btn" onClick={() => setTab("decks")}>Retour aux lots</button>
                 </div>
               </div>
             ) : (
               <div>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: 8,
-                    alignItems: "center",
-                  }}
-                >
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                     <span className="mb-pill">Zone {currentZoneNum}</span>
                     <span className="mb-pill">
-                      {session.listenOnly
-                        ? "Écoute Face A (sans triche)"
-                        : activeDir === "frontToBack"
-                        ? "A → B"
-                        : "B → A"}
+                      {session.listenOnly ? "Écoute Face A" : activeDir === "frontToBack" ? "A → B" : "B → A"}
                     </span>
-                    <span className="mb-pill">Mélangé</span>
                     <span className="mb-pill">Restantes : {session.queue.length}</span>
                   </div>
-
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
-                      className="mb-btn"
-                      onClick={() => (editingCard ? setEditingCard(false) : openCardEditor())}
-                    >
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="mb-btn" onClick={() => (editingCard ? setEditingCard(false) : openCardEditor())}>
                       {editingCard ? "Fermer l'édition" : "Modifier la carte"}
                     </button>
-                    <button className="mb-btn" onClick={() => setSession(null)}>
-                      Quitter
-                    </button>
+                    <button className="mb-btn" onClick={() => setSession(null)}>Quitter</button>
                   </div>
                 </div>
 
                 {editingCard && (
                   <form className="mb-panel" style={{ marginTop: 12 }} onSubmit={saveCardManualEdit}>
-                    <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
-                      Mise à jour manuelle de la carte
-                    </h3>
-
-                    <label className="mb-field-label">
-                      Recto (A)
-                      <input
-                        type="text"
-                        value={draftFront}
-                        onChange={(e) => setDraftFront(e.target.value)}
-                      />
-                    </label>
-
-                    <label className="mb-field-label">
-                      Verso (B)
-                      <input
-                        type="text"
-                        value={draftBack}
-                        onChange={(e) => setDraftBack(e.target.value)}
-                      />
-                    </label>
-
-                    <label className="mb-field-label">
-                      Indice (sans révéler la réponse)
-                      <input
-                        type="text"
-                        value={draftHint}
-                        onChange={(e) => setDraftHint(e.target.value)}
-                      />
-                    </label>
-
+                    <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>Mise à jour manuelle</h3>
+                    <label className="mb-field-label">Recto (A)<input type="text" value={draftFront} onChange={(e) => setDraftFront(e.target.value)} /></label>
+                    <label className="mb-field-label">Verso (B)<input type="text" value={draftBack} onChange={(e) => setDraftBack(e.target.value)} /></label>
+                    <label className="mb-field-label">Indice<input type="text" value={draftHint} onChange={(e) => setDraftHint(e.target.value)} /></label>
                     {currentItem.card.isLanguage && (
-                      <label className="mb-field-label">
-                        Repère de ton / prononciation
-                        <input
-                          type="text"
-                          value={draftToneHint}
-                          onChange={(e) => setDraftToneHint(e.target.value)}
-                        />
-                      </label>
+                      <label className="mb-field-label">Repère de ton<input type="text" value={draftToneHint} onChange={(e) => setDraftToneHint(e.target.value)} /></label>
                     )}
-
-                    <label className="mb-field-label">
-                      Exemple
-                      <input
-                        type="text"
-                        value={draftExample}
-                        onChange={(e) => setDraftExample(e.target.value)}
-                      />
-                    </label>
-
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
-                        gap: 10,
-                        marginTop: 12,
-                      }}
-                    >
+                    <label className="mb-field-label">Exemple<input type="text" value={draftExample} onChange={(e) => setDraftExample(e.target.value)} /></label>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10, marginTop: 12 }}>
                       <label className="mb-field-label" style={{ margin: 0 }}>
                         Zone A → B
-                        <select
-                          value={draftF2bZone}
-                          onChange={(e) => setDraftF2bZone(Number(e.target.value))}
-                        >
-                          {[0, 1, 2, 3, 4].map((z) => (
-                            <option key={z} value={z}>
-                              Zone {z}
-                            </option>
-                          ))}
+                        <select value={draftF2bZone} onChange={(e) => setDraftF2bZone(Number(e.target.value))}>
+                          {[0, 1, 2, 3, 4].map((z) => <option key={z} value={z}>Zone {z}</option>)}
                         </select>
                       </label>
-
                       <label className="mb-field-label" style={{ margin: 0 }}>
                         Zone B → A
-                        <select
-                          value={draftB2fZone}
-                          onChange={(e) => setDraftB2fZone(Number(e.target.value))}
-                        >
-                          {[0, 1, 2, 3, 4].map((z) => (
-                            <option key={z} value={z}>
-                              Zone {z}
-                            </option>
-                          ))}
+                        <select value={draftB2fZone} onChange={(e) => setDraftB2fZone(Number(e.target.value))}>
+                          {[0, 1, 2, 3, 4].map((z) => <option key={z} value={z}>Zone {z}</option>)}
                         </select>
                       </label>
-
                       <label className="mb-field-label" style={{ margin: 0 }}>
                         Prochain sens
-                        <select
-                          value={draftNextDir}
-                          onChange={(e) => setDraftNextDir(e.target.value)}
-                        >
+                        <select value={draftNextDir} onChange={(e) => setDraftNextDir(e.target.value)}>
                           <option value="frontToBack">A → B</option>
                           <option value="backToFront">B → A</option>
                         </select>
                       </label>
                     </div>
-
                     <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
-                      <button type="submit" className="mb-btn mb-btn-primary">
-                        Enregistrer
-                      </button>
-                      <button
-                        type="button"
-                        className="mb-btn"
-                        onClick={() => setEditingCard(false)}
-                      >
-                        Annuler
-                      </button>
+                      <button type="submit" className="mb-btn mb-btn-primary">Enregistrer</button>
+                      <button type="button" className="mb-btn" onClick={() => setEditingCard(false)}>Annuler</button>
                     </div>
                   </form>
                 )}
 
                 {session.listenOnly ? (
                   <div className="mb-panel" style={{ marginTop: 14 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        flexWrap: "wrap",
-                        gap: 8,
-                        alignItems: "center",
-                      }}
-                    >
-                      <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
-                        {currentItem.deck.title} · Entraînement d'oreille (Face A)
-                      </small>
+                    <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                      <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>{currentItem.deck.title} · Écoute Face A</small>
                       {askIsLanguage && (
-                        <button
-                          className="mb-btn mb-btn-accent"
-                          onClick={() => speakText(askSide.text, askSide.lang, speechRate)}
-                        >
+                        <button className="mb-btn mb-btn-accent" onClick={() => speakText(askSide.text, askSide.lang, speechRate)}>
                           Réécouter ({askSide.lang})
                         </button>
                       )}
                     </div>
-
-                    <p style={{ margin: "18px 0", color: "var(--ink-muted)", fontSize: "1rem" }}>
-                      Écoute attentivement et devine le sens avant de passer à la carte suivante (la réponse reste masquée pour travailler l'écoute).
+                    <p style={{ margin: "18px 0", color: "var(--ink-muted)" }}>
+                      Écoute attentivement et devine le sens (réponse masquée pour entraîner l'oreille).
                     </p>
-
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                      <button
-                        className="mb-btn mb-btn-primary"
-                        onClick={() => rateCard("easy")}
-                      >
-                        Compris (suivante)
-                      </button>
-                      <button
-                        className="mb-btn mb-rate-bad"
-                        onClick={() => rateCard("bad")}
-                      >
-                        Pas compris (à rejouer)
-                      </button>
+                      <button className="mb-btn mb-btn-primary" onClick={() => rateCard("easy")}>Compris (suivante)</button>
+                      <button className="mb-btn mb-rate-bad" onClick={() => rateCard("bad")}>Pas compris (à rejouer)</button>
                     </div>
                   </div>
                 ) : (
                   <div className="mb-flip-scene">
                     <div className={`mb-flip-card ${flipped ? "is-flipped" : ""}`}>
-                      {/* RECTO */}
                       <div className="mb-face">
                         <div>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              flexWrap: "wrap",
-                              gap: 8,
-                              alignItems: "center",
-                            }}
-                          >
-                            <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
-                              {currentItem.deck.title}
-                            </small>
-
+                          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                            <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>{currentItem.deck.title}</small>
                             {askIsLanguage && (
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                <button
-                                  className="mb-btn"
-                                  onClick={() => speakText(askSide.text, askSide.lang, speechRate)}
-                                >
-                                  Écouter ({askSide.lang})
-                                </button>
-                                <button
-                                  className="mb-btn"
-                                  onClick={() => handleSpeechTest(askSide.lang)}
-                                >
-                                  Tester voix
-                                </button>
+                                <button className="mb-btn" onClick={() => speakText(askSide.text, askSide.lang, speechRate)}>Écouter</button>
+                                <button className="mb-btn" onClick={() => handleSpeechTest(askSide.lang)}>Tester voix</button>
                                 <label style={{ fontSize: "0.82rem", cursor: "pointer" }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={strictAccents}
-                                    onChange={(e) => setStrictAccents(e.target.checked)}
-                                  />{" "}
-                                  Strict
+                                  <input type="checkbox" checked={strictAccents} onChange={(e) => setStrictAccents(e.target.checked)} /> Strict
                                 </label>
                               </div>
                             )}
                           </div>
-
                           <div className="mb-word">{askSide.text}</div>
-
                           {speechStatus && askIsLanguage && (
                             <div className="mb-note-box">
                               <strong>{speechStatus}</strong>
                               {spokenText && (
                                 <div style={{ marginTop: 4 }}>
-                                  Entendu : <code>{spokenText}</code> · Attendu :{" "}
-                                  <code>{askSide.text}</code> ·{" "}
-                                  <strong>
-                                    {speechMatches ? "Correspondance OK" : "À vérifier"}
-                                  </strong>
+                                  Entendu : <code>{spokenText}</code> · Attendu : <code>{askSide.text}</code> ·{" "}
+                                  <strong>{speechMatches ? "OK" : "À vérifier"}</strong>
                                 </div>
                               )}
                             </div>
                           )}
-
                           {showHint && (
                             <div className="mb-note-box">
-                              <div>
-                                <strong>Indice :</strong>{" "}
-                                {currentItem.card.hint ||
-                                  "Aucun indice enregistré pour cette carte."}
-                              </div>
+                              <strong>Indice :</strong> {currentItem.card.hint || "Aucun indice enregistré."}
                             </div>
                           )}
                         </div>
-
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            flexWrap: "wrap",
-                            gap: 10,
-                            marginTop: 14,
-                          }}
-                        >
-                          <button
-                            className="mb-btn"
-                            onClick={() => {
-                              setShowHint((v) => !v);
-                              setHintUsed(true);
-                            }}
-                          >
+                        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginTop: 14 }}>
+                          <button className="mb-btn" onClick={() => { setShowHint((v) => !v); setHintUsed(true); }}>
                             {showHint ? "Masquer l'indice" : "Afficher l'indice"}
                           </button>
-
-                          <button
-                            className="mb-btn mb-btn-primary"
-                            onClick={() => setFlipped(true)}
-                          >
-                            Retourner la carte
-                          </button>
+                          <button className="mb-btn mb-btn-primary" onClick={() => setFlipped(true)}>Retourner la carte</button>
                         </div>
                       </div>
 
-                      {/* VERSO */}
                       <div className="mb-face mb-face-back">
                         <div>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              gap: 8,
-                            }}
-                          >
+                          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                             <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
-                              Réponse · Zone {currentZoneNum} →{" "}
-                              {hintUsed
-                                ? `Zone ${currentZoneNum} (avec indice)`
-                                : `Zone ${Math.min(MAX_ZONE, currentZoneNum + 1)} si Facile`}
+                              Réponse · Zone {currentZoneNum} → {hintUsed ? `Zone ${currentZoneNum}` : `Zone ${Math.min(MAX_ZONE, currentZoneNum + 1)} si Facile`}
                             </small>
-
                             {ansIsLanguage && (
-                              <button
-                                className="mb-btn"
-                                onClick={() => speakText(ansSide.text, ansSide.lang, speechRate)}
-                              >
-                                Écouter réponse
-                              </button>
+                              <button className="mb-btn" onClick={() => speakText(ansSide.text, ansSide.lang, speechRate)}>Écouter réponse</button>
                             )}
                           </div>
-
-                          <div className="mb-answer-word" style={{ marginTop: 12 }}>
-                            {ansSide.text}
-                          </div>
-
+                          <div className="mb-answer-word" style={{ marginTop: 12 }}>{ansSide.text}</div>
                           {currentItem.card.toneHint && (
-                            <div className="mb-note-box">
-                              <strong>Ton / Prononciation :</strong> {currentItem.card.toneHint}
-                            </div>
+                            <div className="mb-note-box"><strong>Ton :</strong> {currentItem.card.toneHint}</div>
                           )}
-
                           {currentItem.card.example && (
                             <p style={{ margin: "10px 0 0", color: "var(--ink-muted)", fontSize: "0.92rem" }}>
                               <strong>Exemple :</strong> {currentItem.card.example}
                             </p>
                           )}
                         </div>
-
                         <div style={{ marginTop: 16 }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              gap: 8,
-                              marginBottom: 8,
-                            }}
-                          >
+                          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
                             <small style={{ color: "var(--ink-muted)" }}>
-                              {hintUsed
-                                ? "Indice consulté : « Facile » est désactivé pour ce tour."
-                                : "Évalue ton rappel pour mettre à jour la zone :"}
+                              {hintUsed ? "Indice consulté : « Facile » désactivé." : "Évalue ton rappel :"}
                             </small>
-                            <button className="mb-btn" onClick={() => setFlipped(false)}>
-                              Voir le recto
-                            </button>
+                            <button className="mb-btn" onClick={() => setFlipped(false)}>Voir le recto</button>
                           </div>
-
                           <div className="mb-rate-grid">
-                            <button
-                              className="mb-btn mb-rate-bad"
-                              onClick={() => rateCard("bad")}
-                            >
-                              Ne sais pas (→ Zone 0)
-                            </button>
-                            <button
-                              className="mb-btn mb-rate-mid"
-                              onClick={() => rateCard("mid")}
-                            >
-                              Avec indice (Reste Zone {currentZoneNum})
-                            </button>
-                            <button
-                              className="mb-btn mb-rate-easy"
-                              disabled={hintUsed}
-                              onClick={() => rateCard("easy")}
-                            >
+                            <button className="mb-btn mb-rate-bad" onClick={() => rateCard("bad")}>Ne sais pas (→ Zone 0)</button>
+                            <button className="mb-btn mb-rate-mid" onClick={() => rateCard("mid")}>Avec indice (Zone {currentZoneNum})</button>
+                            <button className="mb-btn mb-rate-easy" disabled={hintUsed} onClick={() => rateCard("easy")}>
                               Facile (→ Zone {Math.min(MAX_ZONE, currentZoneNum + 1)})
                             </button>
                           </div>
@@ -1983,15 +1754,7 @@ export default function App() {
 
         {tab === "game" && (
           <section className="mb-panel">
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                justifyContent: "space-between",
-                gap: 12,
-                alignItems: "center",
-              }}
-            >
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
               <div>
                 <h2 style={{ fontFamily: "'Fraunces', serif", margin: 0 }}>Jeu rapide</h2>
                 <p style={{ margin: "4px 0 0", color: "var(--ink-muted)", fontSize: "0.9rem" }}>
@@ -2000,14 +1763,19 @@ export default function App() {
               </div>
 
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <select
-                  style={{ width: "auto", padding: "7px 10px" }}
-                  value={gameSubMode}
-                  onChange={(e) => setGameSubMode(e.target.value)}
-                >
-                  <option value="pronunciation">Mode Prononciation (FR → Langue cible)</option>
-                  <option value="reflex">Mode Réflexe (validation rapide)</option>
+                <select style={{ width: "auto", padding: "7px 10px" }} value={gameSubMode} onChange={(e) => setGameSubMode(e.target.value)}>
+                  <option value="pronunciation">Prononciation (FR → Langue cible)</option>
+                  <option value="reflex">Réflexe (validation rapide)</option>
+                  <option value="sentenceBuilder">Remise en ordre de phrases</option>
                 </select>
+
+                {gameSubMode === "sentenceBuilder" && (
+                  <select style={{ width: "auto", padding: "7px 10px" }} value={sentenceSeriesSize} onChange={(e) => setSentenceSeriesSize(Number(e.target.value))}>
+                    <option value={10}>Série 10</option>
+                    <option value={20}>Série 20</option>
+                    <option value={30}>Série 30</option>
+                  </select>
+                )}
 
                 <button
                   className="mb-btn mb-btn-accent"
@@ -2023,37 +1791,26 @@ export default function App() {
 
             {!game ? (
               <div className="mb-note-box" style={{ marginTop: 16 }}>
-                <strong>Règle du mode Prononciation :</strong> le mot s'affiche en français (langue maternelle) ; tu dois le prononcer à voix haute dans la langue d'apprentissage pour valider (+10 pts). Le bouton <strong>Passer / Je ne sais pas</strong> retire <strong>3 points</strong>.
+                <strong>Modes disponibles :</strong> Prononciation à voix haute, Réflexe rapide, et <strong>Remise en ordre de phrases</strong> (séries de 10/20/30 avec 2 à 3 mots intrus).
               </div>
-            ) : game.finished || !activeGameCard ? (
+            ) : game.finished || !activeGameEntry ? (
               <div className="mb-note-box" style={{ marginTop: 16, borderLeftColor: "var(--ok)" }}>
-                <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
-                  Fin de manche — Score : {game.score} pts
-                </h3>
+                <h3 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>Fin de manche — Score : {game.score} pts</h3>
                 <p style={{ margin: "4px 0 12px" }}>
-                  Validées : <strong>{game.solvedCount}</strong> · Passées (-3 pts) :{" "}
-                  <strong>{game.skippedCount}</strong>
+                  Validées : <strong>{game.solvedCount}</strong> · Passées (-3 pts) : <strong>{game.skippedCount}</strong>
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    className="mb-btn mb-btn-primary"
-                    onClick={() => startQuickGame(game.deckIds, game.subMode)}
-                  >
+                  <button className="mb-btn mb-btn-primary" onClick={() => startQuickGame(game.deckIds, game.subMode)}>
                     Rejouer la manche
                   </button>
                   {game.missedCards.length > 0 && (
                     <button
                       className="mb-btn"
                       onClick={() => {
-                        const q = shuffleArray(game.missedCards);
-                        setGame({
-                          ...game,
-                          queue: q,
-                          missedCards: [],
-                          finished: false,
-                        });
+                        setGame({ ...game, queue: shuffleArray(game.missedCards), missedCards: [], finished: false });
+                        setPlacedTokenIds([]);
+                        setPuzzleChecked(null);
                         setGameFeedback("");
-                        setGameSpoken("");
                       }}
                     >
                       Rejouer les passées ({game.missedCards.length})
@@ -2061,76 +1818,152 @@ export default function App() {
                   )}
                 </div>
               </div>
-            ) : (
+            ) : activePuzzle ? (
               <div style={{ marginTop: 18 }}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: 8,
-                    alignItems: "center",
-                  }}
-                >
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <span className="mb-pill">Score : {game.score} pts</span>
                     <span className="mb-pill">Série : {game.streak}</span>
                     <span className="mb-pill">Restantes : {game.queue.length}</span>
                   </div>
-
                   <label style={{ fontSize: "0.85rem", cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={strictAccents}
-                      onChange={(e) => setStrictAccents(e.target.checked)}
-                    />{" "}
-                    Strict (tons/accents)
+                    <input type="checkbox" checked={strictAccents} onChange={(e) => setStrictAccents(e.target.checked)} /> Strict
+                  </label>
+                </div>
+
+                <div className="mb-note-box" style={{ padding: 18, marginTop: 12 }}>
+                  <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>Sens à reconstituer :</small>
+                  <div className="mb-answer-word" style={{ marginTop: 6 }}>{activePuzzle.translation}</div>
+
+                  <div className="mb-token-slot" aria-label="Phrase construite">
+                    {placedTokenIds.length === 0 ? (
+                      <span style={{ color: "var(--ink-muted)", fontSize: "0.9rem" }}>
+                        Clique sur les mots ci-dessous pour construire la phrase…
+                      </span>
+                    ) : (
+                      placedTokenIds.map((id) => {
+                        const tok = activePuzzle.pool.find((p) => p.id === id);
+                        if (!tok) return null;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            className="mb-token-btn is-placed"
+                            onClick={() => {
+                              setPuzzleChecked(null);
+                              setPlacedTokenIds((prev) => prev.filter((x) => x !== id));
+                            }}
+                          >
+                            {tok.text} ×
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+                    {activePuzzle.pool.map((item) => {
+                      const used = placedTokenIds.includes(item.id);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="mb-token-btn"
+                          disabled={used}
+                          onClick={() => {
+                            setPuzzleChecked(null);
+                            setPlacedTokenIds((prev) => [...prev, item.id]);
+                          }}
+                        >
+                          {item.text}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {puzzleChecked && (
+                  <div className="mb-note-box" style={{ borderLeftColor: puzzleChecked.ok ? "var(--ok)" : "var(--bad)" }}>
+                    <strong>{puzzleChecked.ok ? "Bravo !" : "Correction :"}</strong>{" "}
+                    <code>{puzzleChecked.expected}</code>
+                    {puzzleChecked.toneHint && <div><strong>Ton :</strong> {puzzleChecked.toneHint}</div>}
+                  </div>
+                )}
+
+                {gameFeedback && <p style={{ fontWeight: 600, color: "var(--accent)", marginTop: 10 }}>{gameFeedback}</p>}
+
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
+                  <button className="mb-btn mb-btn-primary" disabled={!placedTokenIds.length} onClick={handleCheckPuzzle}>
+                    Vérifier
+                  </button>
+                  {puzzleChecked?.ok && (
+                    <button
+                      className="mb-btn mb-rate-easy"
+                      onClick={() => advanceGame({ success: true, message: "Phrase suivante !" })}
+                    >
+                      Suivante (+10 pts)
+                    </button>
+                  )}
+                  <button
+                    className="mb-btn"
+                    onClick={() => {
+                      setPlacedTokenIds([]);
+                      setPuzzleChecked(null);
+                    }}
+                  >
+                    Effacer
+                  </button>
+                  <button
+                    className="mb-btn mb-rate-bad"
+                    onClick={() =>
+                      advanceGame({
+                        success: false,
+                        penaltyPoints: 3,
+                        message: `-3 pts · Solution : ${activePuzzle.tokens.join(" ")}`,
+                      })
+                    }
+                  >
+                    Passer (-3 pts)
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ marginTop: 18 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <span className="mb-pill">Score : {game.score} pts</span>
+                    <span className="mb-pill">Série : {game.streak}</span>
+                    <span className="mb-pill">Restantes : {game.queue.length}</span>
+                  </div>
+                  <label style={{ fontSize: "0.85rem", cursor: "pointer" }}>
+                    <input type="checkbox" checked={strictAccents} onChange={(e) => setStrictAccents(e.target.checked)} /> Strict
                   </label>
                 </div>
 
                 <div className="mb-note-box" style={{ padding: 20, marginTop: 12 }}>
                   <small style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
                     {game.subMode === "pronunciation"
-                      ? `À prononcer en ${activeGameCard.card.front.lang || "langue cible"} :`
+                      ? `À prononcer en ${activeGameEntry.card.front.lang || "langue cible"} :`
                       : "Rappel rapide :"}
                   </small>
                   <div className="mb-word">
                     {game.subMode === "pronunciation"
-                      ? activeGameCard.card.back.text
-                      : activeGameCard.card.front.text}
+                      ? activeGameEntry.card.back.text
+                      : activeGameEntry.card.front.text}
                   </div>
-
                   {gameShowAnswer && (
                     <div className="mb-note-box" style={{ borderLeftColor: "var(--ok)" }}>
-                      <strong>Cible :</strong> {activeGameCard.card.front.text} —{" "}
-                      <strong>Sens :</strong> {activeGameCard.card.back.text}
-                      {activeGameCard.card.toneHint && (
-                        <div>
-                          <strong>Ton :</strong> {activeGameCard.card.toneHint}
-                        </div>
-                      )}
+                      <strong>Cible :</strong> {activeGameEntry.card.front.text} — <strong>Sens :</strong> {activeGameEntry.card.back.text}
                     </div>
                   )}
                 </div>
 
-                {gameFeedback && (
-                  <p style={{ fontWeight: 600, color: "var(--accent)", marginTop: 10 }}>
-                    {gameFeedback}
-                  </p>
-                )}
-                {gameSpoken && (
-                  <p style={{ fontSize: "0.88rem", color: "var(--ink-muted)", margin: "4px 0 0" }}>
-                    Dernière écoute : <code>{gameSpoken}</code>
-                  </p>
-                )}
+                {gameFeedback && <p style={{ fontWeight: 600, color: "var(--accent)", marginTop: 10 }}>{gameFeedback}</p>}
+                {gameSpoken && <p style={{ fontSize: "0.88rem", color: "var(--ink-muted)" }}>Dernière écoute : <code>{gameSpoken}</code></p>}
 
                 <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
                   {game.subMode === "pronunciation" ? (
-                    <button
-                      className="mb-btn mb-btn-primary"
-                      disabled={gameListening}
-                      onClick={handleGameListenAndCheck}
-                    >
+                    <button className="mb-btn mb-btn-primary" disabled={gameListening} onClick={handleGameListenAndCheck}>
                       {gameListening ? "Écoute en cours..." : "Prononcer (+10 pts)"}
                     </button>
                   ) : (
@@ -2139,31 +1972,26 @@ export default function App() {
                       onClick={() =>
                         advanceGame({
                           success: true,
-                          message: `+10 pts ! ${activeGameCard.card.front.text} → ${activeGameCard.card.back.text}`,
+                          message: `+10 pts ! ${activeGameEntry.card.front.text} → ${activeGameEntry.card.back.text}`,
                         })
                       }
                     >
                       Validé (+10 pts)
                     </button>
                   )}
-
                   <button
                     className="mb-btn mb-rate-bad"
                     onClick={() =>
                       advanceGame({
                         success: false,
                         penaltyPoints: 3,
-                        message: `-3 pts · Réponse : ${activeGameCard.card.front.text} (${activeGameCard.card.back.text})`,
+                        message: `-3 pts · Réponse : ${activeGameEntry.card.front.text}`,
                       })
                     }
                   >
-                    Passer / Je ne sais pas (-3 pts)
+                    Passer (-3 pts)
                   </button>
-
-                  <button
-                    className="mb-btn"
-                    onClick={() => setGameShowAnswer((v) => !v)}
-                  >
+                  <button className="mb-btn" onClick={() => setGameShowAnswer((v) => !v)}>
                     {gameShowAnswer ? "Masquer la solution" : "Voir la solution"}
                   </button>
                 </div>
@@ -2175,236 +2003,148 @@ export default function App() {
         {tab === "import" && (
           <section className="mb-panel">
             <h2 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
-              1. Générer le prompt JSON pour l'IA
+              1A. Prompt & Import — Flashcards
             </h2>
 
             <label className="mb-field-label">
-              Sujet / Ce que tu veux apprendre ou approfondir
-              <input
-                type="text"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-                placeholder="Ex. Vietnamien du Nord — leçon 4 : famille et repas"
-              />
+              Sujet / Thème
+              <input type="text" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="Ex. Vietnamien du Nord — leçon 4" />
             </label>
 
-            <div
-              style={{
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 12,
-                background: "var(--paper)",
-                border: "1px solid var(--line)",
-              }}
-            >
-              <label style={{ fontWeight: 600, fontSize: "0.9rem", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={attachPdf}
-                  onChange={(e) => setAttachPdf(e.target.checked)}
-                />{" "}
-                Joindre un PDF à la conversation avec l'IA (ajoute un rappel dans le prompt)
+            <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: "var(--paper)", border: "1px solid var(--line)" }}>
+              <label style={{ fontWeight: 600, fontSize: "0.9rem", cursor: "pointer", display: "block" }}>
+                <input type="checkbox" checked={attachPdf} onChange={(e) => setAttachPdf(e.target.checked)} />{" "}
+                Joindre un PDF (ajoute un rappel dans le prompt)
               </label>
-
               {attachPdf && (
                 <div style={{ marginTop: 10 }}>
                   <label className="mb-btn" style={{ cursor: "pointer" }}>
-                    {pdfName ? `PDF sélectionné : ${pdfName}` : "Choisir le fichier PDF de référence"}
-                    <input
-                      type="file"
-                      accept="application/pdf,.pdf"
-                      style={{ display: "none" }}
-                      onChange={(e) => setPdfName(e.target.files?.[0]?.name || "")}
-                    />
+                    {pdfName ? `PDF : ${pdfName}` : "Choisir le PDF"}
+                    <input type="file" accept="application/pdf,.pdf" style={{ display: "none" }} onChange={(e) => setPdfName(e.target.files?.[0]?.name || "")} />
                   </label>
                 </div>
               )}
-
+              <label style={{ fontWeight: 600, fontSize: "0.9rem", cursor: "pointer", display: "block", marginTop: 10 }}>
+                <input type="checkbox" checked={excludeExistingInDeck} onChange={(e) => setExcludeExistingInDeck(e.target.checked)} />{" "}
+                Lister les cartes déjà présentes du lot cible pour éviter les doublons
+              </label>
               <label className="mb-field-label" style={{ marginTop: 10 }}>
-                Contexte ou précisions supplémentaires (optionnel)
-                <input
-                  type="text"
-                  value={extraContext}
-                  onChange={(e) => setExtraContext(e.target.value)}
-                  placeholder="Ex. Ajoute des phrases courantes à l'oral à Hanoï, paires minimales..."
-                />
+                Contexte complémentaire (optionnel)
+                <input type="text" value={extraContext} onChange={(e) => setExtraContext(e.target.value)} />
               </label>
             </div>
 
-            <div
-              style={{
-                marginTop: 14,
-                padding: 12,
-                borderRadius: 12,
-                background: "var(--paper)",
-                border: "1px solid var(--line)",
-              }}
-            >
+            <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: "var(--paper)", border: "1px solid var(--line)" }}>
               <label style={{ fontWeight: 700, fontSize: "0.92rem", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={isLanguageMode}
-                  onChange={(e) => setIsLanguageMode(e.target.checked)}
-                />{" "}
-                Mode apprentissage de langue (active voix, micro et repères de tons sur les cartes)
+                <input type="checkbox" checked={isLanguageMode} onChange={(e) => setIsLanguageMode(e.target.checked)} />{" "}
+                Mode apprentissage de langue
               </label>
-
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 12,
-                  alignItems: "center",
-                  marginTop: 10,
-                }}
-              >
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginTop: 10 }}>
                 <label style={{ fontSize: "0.88rem" }}>
-                  Nombre de cartes :{" "}
-                  <select
-                    style={{ width: "auto", padding: "6px 10px" }}
-                    value={cardCount}
-                    onChange={(e) => setCardCount(Number(e.target.value))}
-                  >
-                    <option value={10}>10</option>
-                    <option value={15}>15</option>
-                    <option value={20}>20</option>
-                    <option value={30}>30</option>
-                    <option value={50}>50</option>
-                    <option value={80}>80</option>
+                  Cartes :{" "}
+                  <select style={{ width: "auto", padding: "6px 10px" }} value={cardCount} onChange={(e) => setCardCount(Number(e.target.value))}>
+                    {[10, 15, 20, 30, 50, 80].map((n) => <option key={n} value={n}>{n}</option>)}
                   </select>
                 </label>
-
                 {isLanguageMode && (
                   <>
                     <label style={{ fontSize: "0.88rem" }}>
-                      Code langue :{" "}
-                      <input
-                        type="text"
-                        value={targetLang}
-                        onChange={(e) => setTargetLang(e.target.value)}
-                        style={{ width: 92, padding: "6px 8px" }}
-                      />
+                      Langue :{" "}
+                      <input type="text" value={targetLang} onChange={(e) => setTargetLang(e.target.value)} style={{ width: 92, padding: "6px 8px" }} />
                     </label>
-
                     <label style={{ fontSize: "0.88rem", cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={northVietnamese}
-                        onChange={(e) => setNorthVietnamese(e.target.checked)}
-                      />{" "}
-                      Vietnamien du Nord
+                      <input type="checkbox" checked={northVietnamese} onChange={(e) => setNorthVietnamese(e.target.checked)} /> Nord
                     </label>
-
                     <label style={{ fontSize: "0.88rem", cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={includeToneHint}
-                        onChange={(e) => setIncludeToneHint(e.target.checked)}
-                      />{" "}
-                      Repères de ton
+                      <input type="checkbox" checked={includeToneHint} onChange={(e) => setIncludeToneHint(e.target.checked)} /> Tons
                     </label>
                   </>
                 )}
               </div>
             </div>
 
-            <div style={{ marginTop: 14, display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="mb-btn mb-btn-accent" onClick={handleCopyPrompt}>
-                Générer et copier le prompt JSON
-              </button>
-              {generatedPrompt && (
-                <button className="mb-btn" onClick={() => setGeneratedPrompt("")}>
-                  Masquer le prompt
-                </button>
-              )}
+            <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button className="mb-btn mb-btn-accent" onClick={handleCopyPrompt}>Copier le prompt flashcards</button>
+              {generatedPrompt && <button className="mb-btn" onClick={() => setGeneratedPrompt("")}>Masquer</button>}
             </div>
+            {promptFeedback && <p style={{ color: "var(--accent)", fontWeight: 600, marginTop: 8 }}>{promptFeedback}</p>}
+            {generatedPrompt && <pre className="mb-code-block"><code>{generatedPrompt}</code></pre>}
 
-            {promptFeedback && (
-              <p style={{ color: "var(--accent)", fontWeight: 600, marginTop: 8 }}>
-                {promptFeedback}
-              </p>
-            )}
-
-            {generatedPrompt && (
-              <pre className="mb-code-block" aria-label="Prompt JSON généré">
-                <code>{generatedPrompt}</code>
-              </pre>
-            )}
-
-            <hr style={{ border: "none", borderTop: "1px solid var(--line)", margin: "22px 0" }} />
-
-            <h2 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
-              2. Importer les flashcards (JSON)
-            </h2>
-
-            <label className="mb-field-label">
-              Destination de l'import
-              <select
-                value={targetDeckId}
-                onChange={(e) => setTargetDeckId(e.target.value)}
-              >
-                <option value="__NEW__">Créer un nouveau lot</option>
-                {data.decks.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    Étoffer le lot existant : {d.title} ({d.cards.length} cartes)
-                  </option>
-                ))}
-              </select>
-            </label>
+            <label className="mb-field-label">Destination de l'import</label>
+            <select value={targetDeckId} onChange={(e) => setTargetDeckId(e.target.value)}>
+              <option value="__NEW__">Créer un nouveau lot</option>
+              {data.decks.map((d) => (
+                <option key={d.id} value={d.id}>Étoffer : {d.title} ({d.cards.length} cartes)</option>
+              ))}
+            </select>
 
             {!selectedTargetDeck && (
               <label className="mb-field-label">
                 Titre du nouveau lot
-                <input
-                  type="text"
-                  value={importTitle}
-                  onChange={(e) => setImportTitle(e.target.value)}
-                  placeholder="Ex. Vietnamien du Nord — Cours complet"
-                />
+                <input type="text" value={importTitle} onChange={(e) => setImportTitle(e.target.value)} />
               </label>
             )}
 
-            <label className="mb-field-label">
-              JSON retourné par l'IA
-              <textarea
-                rows={7}
-                value={jsonText}
-                onChange={(e) => setJsonText(e.target.value)}
-                placeholder="Colle ici le bloc ```json ... ``` ou le tableau JSON généré par l'IA..."
-              />
-            </label>
-
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 12 }}>
-              <button className="mb-btn" onClick={handlePreview}>
-                Prévisualiser
-              </button>
-              <button
-                className="mb-btn mb-btn-primary"
-                disabled={!previewCards}
-                onClick={handleConfirmImport}
-              >
-                {selectedTargetDeck
-                  ? `Ajouter au lot « ${selectedTargetDeck.title} »`
-                  : "Créer le lot"}
+            <label className="mb-field-label">JSON flashcards</label>
+            <textarea rows={5} value={jsonText} onChange={(e) => setJsonText(e.target.value)} placeholder="Colle ici le bloc ```json ... ``` des flashcards..." />
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 10 }}>
+              <button className="mb-btn" onClick={handlePreview}>Prévisualiser</button>
+              <button className="mb-btn mb-btn-primary" disabled={!previewCards} onClick={handleConfirmImport}>
+                {selectedTargetDeck ? `Ajouter à « ${selectedTargetDeck.title} »` : "Créer le lot"}
               </button>
             </div>
-
-            {importError && (
-              <p style={{ color: "var(--bad)", fontWeight: 600, marginTop: 10 }}>
-                {importError}
-              </p>
-            )}
-
+            {importError && <p style={{ color: "var(--bad)", fontWeight: 600 }}>{importError}</p>}
             {previewCards && (
               <div className="mb-note-box" style={{ borderLeftColor: "var(--ok)" }}>
-                <strong>{previewCards.length} carte(s) prête(s)</strong> · Destination :{" "}
-                <strong>
-                  {selectedTargetDeck
-                    ? `Lot « ${selectedTargetDeck.title} »`
-                    : "Nouveau lot"}
-                </strong>{" "}
-                · Exemple : <em>{previewCards[0].front.text}</em> →{" "}
-                <em>{previewCards[0].back.text}</em>
+                <strong>{previewCards.length} carte(s) prête(s)</strong>
+              </div>
+            )}
+
+            <hr style={{ border: "none", borderTop: "1px solid var(--line)", margin: "26px 0" }} />
+
+            <h2 style={{ fontFamily: "'Fraunces', serif", marginTop: 0 }}>
+              1B. Prompt & Import séparé — Jeu « Phrases à ordonner »
+            </h2>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+              <input
+                type="text"
+                value={sentenceTopic}
+                onChange={(e) => setSentenceTopic(e.target.value)}
+                placeholder="Thème des phrases (ex. Vietnamien du Nord — repas)"
+                style={{ flex: "1 1 260px" }}
+              />
+              <select
+                style={{ width: "auto", padding: "10px 12px" }}
+                value={sentenceCount}
+                onChange={(e) => setSentenceCount(Number(e.target.value))}
+              >
+                <option value={10}>10 phrases</option>
+                <option value={20}>20 phrases</option>
+                <option value={30}>30 phrases</option>
+              </select>
+              <button className="mb-btn mb-btn-accent" onClick={handleCopySentencePrompt}>
+                Copier le prompt phrases
+              </button>
+            </div>
+            {sentenceFeedback && <p style={{ color: "var(--accent)", fontWeight: 600, marginTop: 8 }}>{sentenceFeedback}</p>}
+            {sentencePrompt && <pre className="mb-code-block"><code>{sentencePrompt}</code></pre>}
+
+            <label className="mb-field-label">Nom du pack de phrases</label>
+            <input type="text" value={sentencePackTitle} onChange={(e) => setSentencePackTitle(e.target.value)} placeholder="Ex. Vietnamien — Leçon 4 phrases" />
+
+            <label className="mb-field-label">JSON phrases à ordonner</label>
+            <textarea rows={5} value={sentenceJsonText} onChange={(e) => setSentenceJsonText(e.target.value)} placeholder="Colle ici le bloc ```json ... ``` des phrases avec distracteurs..." />
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 10 }}>
+              <button className="mb-btn" onClick={handlePreviewSentences}>Prévisualiser phrases</button>
+              <button className="mb-btn mb-btn-primary" disabled={!previewPuzzles} onClick={handleConfirmSentenceImport}>
+                Importer le pack de phrases
+              </button>
+            </div>
+            {sentenceImportError && <p style={{ color: "var(--bad)", fontWeight: 600 }}>{sentenceImportError}</p>}
+            {previewPuzzles && (
+              <div className="mb-note-box" style={{ borderLeftColor: "var(--ok)" }}>
+                <strong>{previewPuzzles.length} phrase(s) prête(s)</strong>
               </div>
             )}
           </section>
